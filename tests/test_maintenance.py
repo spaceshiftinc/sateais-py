@@ -1,0 +1,166 @@
+"""計画停止の応答（503 MAINTENANCE）のテスト
+
+応答の見分けと Retry-After の読み取り、wait() が待ち続けること、投入を
+自動で送り直さないことを守る。
+"""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+
+import httpx
+import pytest
+
+from sateais import APIError, Client, JobStatus, JobTimeoutError, MaintenanceError
+from sateais._http import HttpApiClient
+from tests.conftest import FakeApiClient, FakeClock, make_job
+
+_BODY = {"error": {"code": "MAINTENANCE", "message": "Under maintenance."}}
+
+
+def _client(response: httpx.Response, seen: list[httpx.Request] | None = None) -> Client:
+    """固定の応答を返す HttpApiClient を結線した Client"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return response
+
+    http = httpx.Client(base_url="https://api.test", transport=httpx.MockTransport(handler))
+    return Client(api=HttpApiClient("sk_test", http_client=http))
+
+
+def _maintenance(retry_after: int | None = None) -> MaintenanceError:
+    return MaintenanceError(503, "MAINTENANCE", "Under maintenance.", retry_after=retry_after)
+
+
+# --- 応答の見分け ---
+
+
+def test_maintenance_response_raises_maintenance_error() -> None:
+    client = _client(httpx.Response(503, json=_BODY, headers={"Retry-After": "120"}))
+    # これまでの `except APIError` でも捕まる
+    with pytest.raises(APIError) as exc:
+        client.jobs.status("j-1")
+    err = exc.value
+    assert isinstance(err, MaintenanceError)
+    assert (err.status_code, err.code, err.message) == (503, "MAINTENANCE", "Under maintenance.")
+    assert err.retry_after == 120
+
+
+@pytest.mark.parametrize(
+    "status_code,body",
+    [
+        (503, {"error": {"code": "SERVICE_UNAVAILABLE", "message": "x"}}),
+        (503, {"message": "Service Unavailable"}),
+        (500, _BODY),
+    ],
+)
+def test_other_server_errors_stay_plain_api_error(status_code: int, body: dict) -> None:
+    client = _client(httpx.Response(status_code, json=body, headers={"Retry-After": "120"}))
+    with pytest.raises(APIError) as exc:
+        client.jobs.status("j-1")
+    assert type(exc.value) is APIError
+
+
+@pytest.mark.parametrize(
+    "header,expected",
+    [
+        (None, None),
+        ("0", 0),
+        ("", None),
+        ("-5", None),
+        ("1.5", None),
+        ("soon", None),
+        ("9" * 5000, None),
+        ("Wed, 99 Foo 2026 00:00:00 GMT", None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0),
+    ],
+)
+def test_retry_after_is_seconds_or_none(header: str | None, expected: int | None) -> None:
+    headers = {} if header is None else {"Retry-After": header}
+    with pytest.raises(MaintenanceError) as exc:
+        _client(httpx.Response(503, json=_BODY, headers=headers)).jobs.status("j-1")
+    assert exc.value.retry_after == expected
+
+
+def test_retry_after_http_date_becomes_remaining_seconds() -> None:
+    at = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=600), usegmt=True)
+    with pytest.raises(MaintenanceError) as exc:
+        _client(httpx.Response(503, json=_BODY, headers={"Retry-After": at})).jobs.status("j-1")
+    assert exc.value.retry_after is not None
+    assert 590 <= exc.value.retry_after <= 600
+
+
+# --- 投入は送り直さない ---
+
+
+def test_submission_is_not_resent_on_maintenance() -> None:
+    seen: list[httpx.Request] = []
+    client = _client(httpx.Response(503, json=_BODY, headers={"Retry-After": "0"}), seen)
+    with pytest.raises(MaintenanceError):
+        client.analyze.ship(scene_id="S1A_X")
+    assert len(seen) == 1
+
+
+# --- wait() は待ち続ける ---
+
+
+@pytest.mark.parametrize("retry_after,slept", [(120, 120), (5, 30), (None, 30)])
+def test_wait_continues_through_maintenance(
+    clock: FakeClock, retry_after: int | None, slept: int
+) -> None:
+    """待つ秒は Retry-After とポーリング間隔の大きいほう"""
+    api = FakeApiClient(
+        job_sequence=[
+            make_job(status=JobStatus.PROCESSING),
+            _maintenance(retry_after),
+            make_job(status=JobStatus.COMPLETED),
+        ],
+        result={"features": []},
+    )
+    assert Client(api=api).jobs.wait("j-1", poll_interval=30) == {"features": []}
+    assert clock.sleeps == [30, slept]
+
+
+def test_wait_continues_when_result_download_hits_maintenance(clock: FakeClock) -> None:
+    """完了を見たあとの結果の取得で止まっていても待つ。完了の通知は 1 回だけ"""
+    api = FakeApiClient(
+        next_job=make_job(status=JobStatus.COMPLETED),
+        result={"features": []},
+        result_errors=[_maintenance(60)],
+    )
+    polls: list[str] = []
+    result = Client(api=api).jobs.wait("j-1", on_poll=lambda j: polls.append(j.status.value))
+    assert result == {"features": []}
+    assert clock.sleeps == [60]
+    assert polls == ["completed"]
+
+
+def test_wait_honors_timeout_during_maintenance(clock: FakeClock) -> None:
+    """Retry-After が timeout より長くても、timeout で抜ける"""
+    api = FakeApiClient(job_sequence=[_maintenance(3600), _maintenance(3600)])
+    with pytest.raises(JobTimeoutError) as exc:
+        Client(api=api).jobs.wait("j-1", poll_interval=30, timeout=100)
+    assert clock.now == 100
+    assert isinstance(exc.value.__cause__, MaintenanceError)
+
+
+def test_wait_caps_sleep_to_platform_limit(clock: FakeClock) -> None:
+    """桁外れの Retry-After でも time.sleep が受け取れる長さに収める"""
+    api = FakeApiClient(
+        job_sequence=[_maintenance(10**18), make_job(status=JobStatus.COMPLETED)],
+    )
+    Client(api=api).jobs.wait("j-1")
+    assert clock.sleeps == [threading.TIMEOUT_MAX]
+
+
+@pytest.mark.parametrize("status_code", [500, 503])
+def test_wait_still_raises_other_server_errors(clock: FakeClock, status_code: int) -> None:
+    api = FakeApiClient(job_sequence=[APIError(status_code, "INTERNAL_ERROR", "boom")])
+    with pytest.raises(APIError) as exc:
+        Client(api=api).jobs.wait("j-1")
+    assert exc.value.status_code == status_code
+    assert clock.sleeps == []
