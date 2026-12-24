@@ -110,8 +110,8 @@ geojson = client.jobs.wait(
 )
 ```
 
-計画停止の間も `wait()` は例外にならず、`Retry-After` と `poll_interval` の大きいほうの秒だけ
-待って続けます（`timeout` には数えます）。
+計画停止の間も `wait()` は例外にならず、`Retry-After`（1 時間まで）と `poll_interval` の
+大きいほうの秒だけ待って続けます（`timeout` には数えます）。
 
 ### 例外
 

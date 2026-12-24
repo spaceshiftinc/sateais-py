@@ -28,9 +28,8 @@ ENV_BASE_URL = "SATEAIS_BASE_URL"
 #: `Jobs.wait` と CLI の `--poll-interval` の既定（秒）
 DEFAULT_POLL_INTERVAL = 30.0
 
-#: `Retry-After` に従って 1 回に待つ最長（秒）。長すぎる値は `time.sleep` が OSError にするので、
-#: 1 日で確かめ直す
-_MAX_RETRY_AFTER_SLEEP = 86_400
+#: `Retry-After` に従って 1 回に待つ最長（秒）。予定より早い再開に気づくため、1 時間で確かめ直す
+_MAX_RETRY_AFTER_SLEEP = 3_600
 
 PollCallback = Callable[[Job], None]
 
@@ -319,7 +318,7 @@ class Jobs:
         """ジョブが完了するまで待機し、結果 GeoJSON を返す
 
         計画停止の応答（503 `MAINTENANCE`）が返っても、ジョブは失敗にせず待ち続ける。
-        その間は `Retry-After` と `poll_interval` の大きいほうの秒だけ待ち、
+        その間は `Retry-After`（1 時間まで）と `poll_interval` の大きいほうの秒だけ待ち、
         `on_poll` は呼ばれない。
 
         Args:

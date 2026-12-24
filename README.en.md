@@ -114,7 +114,7 @@ geojson = client.jobs.wait(
 ```
 
 During planned maintenance `wait()` does not raise: it keeps waiting, sleeping for the
-larger of `Retry-After` and `poll_interval` (this time counts toward `timeout`).
+larger of `Retry-After` (capped at one hour) and `poll_interval` (this time counts toward `timeout`).
 
 ### Exceptions
 

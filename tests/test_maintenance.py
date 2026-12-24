@@ -148,13 +148,14 @@ def test_wait_honors_timeout_during_maintenance(clock: FakeClock) -> None:
     assert isinstance(exc.value.__cause__, MaintenanceError)
 
 
-def test_wait_rechecks_within_a_day(clock: FakeClock) -> None:
-    """桁外れの Retry-After でも、1 日で確かめ直す（time.sleep は長すぎる値で OSError になる）"""
+@pytest.mark.parametrize("retry_after", [3_601, 86_400, 10**18])
+def test_wait_rechecks_within_an_hour(clock: FakeClock, retry_after: int) -> None:
+    """長い Retry-After でも 1 時間で確かめ直す（予定より早い再開に気づく。time.sleep は長すぎると OSError）"""
     api = FakeApiClient(
-        job_sequence=[_maintenance(10**18), make_job(status=JobStatus.COMPLETED)],
+        job_sequence=[_maintenance(retry_after), make_job(status=JobStatus.COMPLETED)],
     )
     Client(api=api).jobs.wait("j-1")
-    assert clock.sleeps == [86_400]
+    assert clock.sleeps == [3_600]
 
 
 @pytest.mark.parametrize("status_code", [500, 503])

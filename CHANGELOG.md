@@ -17,7 +17,7 @@
 
 - SDK / CLI: `jobs.wait()` の `poll_interval` と CLI の `--poll-interval` の既定を 10 秒から 30 秒に変更。
   指定した値は今のまま効く
-- SDK / CLI: `jobs.wait()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After` と
+- SDK / CLI: `jobs.wait()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After`（1 時間まで）と
   `poll_interval` の大きいほうの秒だけ待って続ける。ほかの 5xx は今のまま例外になる
 
 ### Fixed
