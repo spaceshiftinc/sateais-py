@@ -9,6 +9,9 @@ Port を Protocol で切ることでテスト時の Fake 差し替えを可能�
 
 from __future__ import annotations
 
+import math
+import time
+from email.utils import parsedate_to_datetime
 from typing import Any, NoReturn, Protocol, runtime_checkable
 
 import httpx
@@ -17,6 +20,7 @@ from ._errors import (
     APIError,
     AuthenticationError,
     InsufficientCreditsError,
+    MaintenanceError,
     NotFoundError,
     RateLimitError,
     ValidationError,
@@ -255,6 +259,21 @@ def _as_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _retry_after_seconds(value: str | None) -> int | None:
+    """Retry-After ヘッダ（秒の整数か HTTP の日付）を秒にする（無い・読めないときは None）"""
+    if value is None:
+        return None
+    try:
+        if value.isascii() and value.isdigit():
+            return int(value)
+        if value.endswith("GMT"):
+            return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
+    except ValueError:
+        # 桁が多すぎる整数、日付として読めない文字列
+        pass
+    return None
+
+
 def _raise_api_error(response: httpx.Response) -> NoReturn:
     """エラーレスポンスを APIError サブクラスに変換して送出する"""
     try:
@@ -276,6 +295,14 @@ def _raise_api_error(response: httpx.Response) -> NoReturn:
         else:
             code = body.get("error_code")
             message = body.get("error_message") or body.get("message") or message
+
+    if response.status_code == 503 and code == "MAINTENANCE":
+        raise MaintenanceError(
+            response.status_code,
+            code,
+            message,
+            retry_after=_retry_after_seconds(response.headers.get("Retry-After")),
+        )
 
     cls = _STATUS_CODE_MAP.get(response.status_code, APIError)
     raise cls(response.status_code, code, message)

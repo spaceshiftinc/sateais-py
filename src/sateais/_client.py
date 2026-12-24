@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
@@ -16,6 +17,7 @@ from ._errors import (
     CredentialsNotFoundError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
     UnknownJobStatusError,
 )
 from ._http import DEFAULT_API_BASE_URL, ApiClient, HttpApiClient
@@ -23,6 +25,9 @@ from ._types import AnalysisPreview, AnalysisRequest, AnalysisType, Job, JobStat
 
 ENV_API_KEY = "SATEAIS_API_KEY"
 ENV_BASE_URL = "SATEAIS_BASE_URL"
+
+#: `Jobs.wait` と CLI の `--poll-interval` の既定（秒）
+DEFAULT_POLL_INTERVAL = 30.0
 
 PollCallback = Callable[[Job], None]
 
@@ -303,17 +308,21 @@ class Jobs:
         self,
         job_id: str,
         *,
-        poll_interval: float = 10.0,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float | None = None,
         on_poll: PollCallback | None = None,
         max_unknown_polls: int = 10,
     ) -> dict[str, Any]:
         """ジョブが完了するまで待機し、結果 GeoJSON を返す
 
+        計画停止の応答（503 `MAINTENANCE`）が返っても、ジョブは失敗にせず待ち続ける。
+        その間は `Retry-After` と `poll_interval` の大きいほうの秒だけ待ち、
+        `on_poll` は呼ばれない。
+
         Args:
             job_id: ジョブID
-            poll_interval: ポーリング間隔（秒）
-            timeout: タイムアウト秒数。None で無限待機
+            poll_interval: ポーリング間隔（秒）。既定 30 秒
+            timeout: タイムアウト秒数。None で無限待機。計画停止の間も数える
             on_poll: 毎回のポーリング後に呼ばれるコールバック
             max_unknown_polls: ステータスが UNKNOWN のまま連続して許容するポーリング回数。
                 これを超えたら `UnknownJobStatusError` を送出する。既定 `timeout=None`
@@ -327,12 +336,16 @@ class Jobs:
         start = time.monotonic()
         unknown_streak = 0
         while True:
-            job = self._api.get_job(job_id)
+            job = self._through_maintenance(
+                lambda: self._api.get_job(job_id), job_id, poll_interval, timeout, start
+            )
             if on_poll is not None:
                 on_poll(job)
 
             if job.is_completed:
-                return self._api.get_job_result(job_id)
+                return self._through_maintenance(
+                    lambda: self._api.get_job_result(job_id), job_id, poll_interval, timeout, start
+                )
             if job.is_failed:
                 raise JobFailedError(job)
 
@@ -346,10 +359,41 @@ class Jobs:
             else:
                 unknown_streak = 0
 
-            if timeout is not None and time.monotonic() - start > timeout:
+            delay = _within_timeout(poll_interval, timeout, start)
+            if delay is None:
                 raise JobTimeoutError(
                     f"Job {job_id} did not complete within {timeout}s "
                     f"(last status={job.status.value})"
                 )
+            time.sleep(delay)
 
-            time.sleep(poll_interval)
+    @staticmethod
+    def _through_maintenance(
+        fetch: Callable[[], T],
+        job_id: str,
+        poll_interval: float,
+        timeout: float | None,
+        start: float,
+    ) -> T:
+        """fetch を呼び、計画停止の応答の間は待って呼び直す（wait の読み取り専用）"""
+        while True:
+            try:
+                return fetch()
+            except MaintenanceError as e:
+                # time.sleep が受け取れる長さを超えないようにする
+                wanted = min(max(poll_interval, e.retry_after or 0), threading.TIMEOUT_MAX)
+                delay = _within_timeout(wanted, timeout, start)
+                if delay is None:
+                    raise JobTimeoutError(
+                        f"Job {job_id} did not complete within {timeout}s "
+                        "(API is under maintenance)"
+                    ) from e
+            time.sleep(delay)
+
+
+def _within_timeout(delay: float, timeout: float | None, start: float) -> float | None:
+    """待つ秒を timeout までの残りに収める（すでに過ぎていれば None）"""
+    if timeout is None:
+        return delay
+    remaining = timeout - (time.monotonic() - start)
+    return min(delay, remaining) if remaining > 0 else None

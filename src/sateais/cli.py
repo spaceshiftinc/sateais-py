@@ -15,7 +15,15 @@ import sys
 import time
 from typing import Any
 
-from ._client import ENV_API_KEY, ENV_BASE_URL, Analyze, Jobs, PollCallback, Preview
+from ._client import (
+    DEFAULT_POLL_INTERVAL,
+    ENV_API_KEY,
+    ENV_BASE_URL,
+    Analyze,
+    Jobs,
+    PollCallback,
+    Preview,
+)
 from ._credentials import load_api_key, save_api_key
 from ._errors import (
     APIError,
@@ -214,8 +222,8 @@ def _add_analyze(sub: argparse._SubParsersAction) -> None:
         sp.add_argument(
             "--poll-interval",
             type=float,
-            default=10.0,
-            help="Polling interval in seconds (default: 10)",
+            default=DEFAULT_POLL_INTERVAL,
+            help="Polling interval in seconds (default: 30)",
         )
         sp.add_argument(
             "--timeout",
@@ -256,7 +264,7 @@ def _add_jobs(sub: argparse._SubParsersAction) -> None:
 
     sp = jobs_sub.add_parser("wait", help="Wait for job completion and download result")
     sp.add_argument("job_id")
-    sp.add_argument("--poll-interval", type=float, default=10.0)
+    sp.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
     sp.add_argument("--timeout", type=float, default=None)
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
     sp.add_argument("--ducky", action="store_true", help=argparse.SUPPRESS)

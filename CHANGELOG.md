@@ -6,6 +6,25 @@
 
 ## [Unreleased]
 
+### Added
+
+- SDK: 計画停止の応答（503 `MAINTENANCE`）を表す例外 `MaintenanceError` を追加。`APIError` の
+  サブクラスなので、今の `except APIError` はそのまま効く。`retry_after` で `Retry-After` を秒の整数で
+  読める（秒と HTTP の日付の両方を受け、無い・読めないときは `None`）。投入は、二重の投入を避けるため
+  自動で送り直さない
+
+### Changed
+
+- SDK / CLI: `jobs.wait()` の `poll_interval` と CLI の `--poll-interval` の既定を 10 秒から 30 秒に変更。
+  指定した値は今のまま効く
+- SDK / CLI: `jobs.wait()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After` と
+  `poll_interval` の大きいほうの秒だけ待って続ける。ほかの 5xx は今のまま例外になる
+
+### Fixed
+
+- SDK / CLI: `jobs.wait()` が、`timeout` の残りより `poll_interval` が長いときに `timeout` を過ぎるまで
+  待っていた。残りの秒だけ待ち、最後に 1 回確かめてから `JobTimeoutError` を送出する
+
 ## [0.2.0] - 2026-09-01
 
 投入前プレビューへの対応が主な内容。API の `POST /api/v1/analyze/{endpoint}/preview`
