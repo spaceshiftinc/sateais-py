@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import os
-import threading
 import time
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
@@ -28,6 +27,10 @@ ENV_BASE_URL = "SATEAIS_BASE_URL"
 
 #: `Jobs.wait` と CLI の `--poll-interval` の既定（秒）
 DEFAULT_POLL_INTERVAL = 30.0
+
+#: `Retry-After` に従って 1 回に待つ最長（秒）。長すぎる値は `time.sleep` が OSError にするので、
+#: 1 日で確かめ直す
+_MAX_RETRY_AFTER_SLEEP = 86_400
 
 PollCallback = Callable[[Job], None]
 
@@ -380,8 +383,7 @@ class Jobs:
             try:
                 return fetch()
             except MaintenanceError as e:
-                # time.sleep が受け取れる長さを超えないようにする
-                wanted = min(max(poll_interval, e.retry_after or 0), threading.TIMEOUT_MAX)
+                wanted = max(poll_interval, min(e.retry_after or 0, _MAX_RETRY_AFTER_SLEEP))
                 delay = _within_timeout(wanted, timeout, start)
                 if delay is None:
                     raise JobTimeoutError(

@@ -268,8 +268,8 @@ def _retry_after_seconds(value: str | None) -> int | None:
             return int(value)
         if value.endswith("GMT"):
             return max(0, math.ceil(parsedate_to_datetime(value).timestamp() - time.time()))
-    except ValueError:
-        # 桁が多すぎる整数、日付として読めない文字列
+    except (ValueError, OverflowError):
+        # 桁が多すぎる整数や年、日付として読めない文字列
         pass
     return None
 

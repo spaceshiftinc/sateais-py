@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import threading
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -76,6 +75,7 @@ def test_other_server_errors_stay_plain_api_error(status_code: int, body: dict) 
         ("soon", None),
         ("9" * 5000, None),
         ("Wed, 99 Foo 2026 00:00:00 GMT", None),
+        ("Mon, 01 Jan 99999999999 00:00:00 GMT", None),
         ("Wed, 21 Oct 2015 07:28:00 GMT", 0),
     ],
 )
@@ -148,13 +148,13 @@ def test_wait_honors_timeout_during_maintenance(clock: FakeClock) -> None:
     assert isinstance(exc.value.__cause__, MaintenanceError)
 
 
-def test_wait_caps_sleep_to_platform_limit(clock: FakeClock) -> None:
-    """桁外れの Retry-After でも time.sleep が受け取れる長さに収める"""
+def test_wait_rechecks_within_a_day(clock: FakeClock) -> None:
+    """桁外れの Retry-After でも、1 日で確かめ直す（time.sleep は長すぎる値で OSError になる）"""
     api = FakeApiClient(
         job_sequence=[_maintenance(10**18), make_job(status=JobStatus.COMPLETED)],
     )
     Client(api=api).jobs.wait("j-1")
-    assert clock.sleeps == [threading.TIMEOUT_MAX]
+    assert clock.sleeps == [86_400]
 
 
 @pytest.mark.parametrize("status_code", [500, 503])
