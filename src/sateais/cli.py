@@ -614,6 +614,10 @@ def _wait_for_job(
         )
 
 
+# スピナーの行に、再開の目安まで収まる端末の幅
+_WIDE_TERM_W = 70
+
+
 class _SpinnerProgress:
     """wait 中の様子をスピナーのステータスに出す（対話端末）"""
 
@@ -624,7 +628,11 @@ class _SpinnerProgress:
         self._spinner.set_status(job.status.value)
 
     def on_maintenance(self, error: MaintenanceError) -> None:
-        self._spinner.set_status(f"under maintenance{_minutes_left(error)}")
+        # 折り返すと画面が流れ続けるので、狭い端末では短い文にする
+        wide = shutil.get_terminal_size().columns >= _WIDE_TERM_W
+        self._spinner.set_status(
+            f"under maintenance{_minutes_left(error)}" if wide else "API paused"
+        )
 
 
 class _LogProgress:

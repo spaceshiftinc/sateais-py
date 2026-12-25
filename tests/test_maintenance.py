@@ -14,7 +14,8 @@ import pytest
 
 from sateais import APIError, Client, JobStatus, JobTimeoutError, MaintenanceError
 from sateais._http import HttpApiClient
-from sateais.cli import main
+from sateais._spinner import SatelliteSpinner, _render
+from sateais.cli import _SpinnerProgress, main
 from tests.conftest import FakeApiClient, FakeClock, make_job
 
 _BODY = {"error": {"code": "MAINTENANCE", "message": "Under maintenance."}}
@@ -174,6 +175,20 @@ def test_cli_says_once_per_outage_that_it_is_waiting(
         "[j-1] SateAIs is under planned maintenance; still waiting (about 90 min left)",
         "[j-1] SateAIs is under planned maintenance; still waiting",
     ]
+
+
+@pytest.mark.parametrize("columns,shows_minutes", [(40, False), (69, False), (70, True)])
+def test_cli_spinner_stays_on_one_line_during_maintenance(
+    monkeypatch: pytest.MonkeyPatch, columns: int, shows_minutes: bool
+) -> None:
+    """折り返すと、待つ間ずっと画面が流れる。狭い端末では短い文にする"""
+    monkeypatch.setenv("COLUMNS", str(columns))
+    spinner = SatelliteSpinner()
+    _SpinnerProgress(spinner).on_maintenance(_maintenance(86_400))
+    line = _render(3, spinner._status)[0]  # 点が最も多いコマ
+    assert ("under maintenance" if shows_minutes else "API paused") in line
+    assert ("1440 min" in line) is shows_minutes
+    assert len(line) <= columns
 
 
 @pytest.mark.parametrize("retry_after", [3_601, 86_400, 10**18])
