@@ -31,6 +31,9 @@ DEFAULT_POLL_INTERVAL = 30.0
 #: `Retry-After` に従って 1 回に待つ最長（秒）。予定より早い再開に気づくため、1 時間で確かめ直す
 _MAX_RETRY_AFTER_SLEEP = 3_600
 
+# 計画停止の間に 1 回に待つ最短の秒。poll_interval が 0 でも、休まず打ち続けない
+_MIN_MAINTENANCE_SLEEP = 1
+
 PollCallback = Callable[[Job], None]
 
 #: `_AnalysisEndpoints` の戻り値（投入なら Job、プレビューなら AnalysisPreview）
@@ -295,6 +298,9 @@ class Preview(_AnalysisEndpoints[AnalysisPreview]):
 class Jobs:
     """ジョブ管理用ファサード"""
 
+    # CLI が、計画停止を待っていることを表示するために差し込む（公開 API ではない）
+    _on_maintenance: Callable[[MaintenanceError], None] | None = None
+
     def __init__(self, api: ApiClient) -> None:
         self._api = api
 
@@ -369,8 +375,8 @@ class Jobs:
                 )
             time.sleep(delay)
 
-    @staticmethod
     def _through_maintenance(
+        self,
         fetch: Callable[[], T],
         job_id: str,
         poll_interval: float,
@@ -382,7 +388,13 @@ class Jobs:
             try:
                 return fetch()
             except MaintenanceError as e:
-                wanted = max(poll_interval, min(e.retry_after or 0, _MAX_RETRY_AFTER_SLEEP))
+                if self._on_maintenance is not None:
+                    self._on_maintenance(e)
+                wanted = max(
+                    poll_interval,
+                    _MIN_MAINTENANCE_SLEEP,
+                    min(e.retry_after or 0, _MAX_RETRY_AFTER_SLEEP),
+                )
                 delay = _within_timeout(wanted, timeout, start)
                 if delay is None:
                     raise JobTimeoutError(

@@ -14,6 +14,7 @@ import pytest
 
 from sateais import APIError, Client, JobStatus, JobTimeoutError, MaintenanceError
 from sateais._http import HttpApiClient
+from sateais.cli import main
 from tests.conftest import FakeApiClient, FakeClock, make_job
 
 _BODY = {"error": {"code": "MAINTENANCE", "message": "Under maintenance."}}
@@ -146,6 +147,33 @@ def test_wait_honors_timeout_during_maintenance(clock: FakeClock) -> None:
         Client(api=api).jobs.wait("j-1", poll_interval=30, timeout=100)
     assert clock.now == 100
     assert isinstance(exc.value.__cause__, MaintenanceError)
+
+
+@pytest.mark.parametrize("retry_after", [None, 0])
+def test_wait_never_hammers_during_maintenance(clock: FakeClock, retry_after: int | None) -> None:
+    """間隔 0 の指定でも、計画停止の間は休まず打ち続けない"""
+    api = FakeApiClient(
+        job_sequence=[_maintenance(retry_after), make_job(status=JobStatus.COMPLETED)]
+    )
+    Client(api=api).jobs.wait("j-1", poll_interval=0)
+    assert clock.sleeps == [1]
+
+
+def test_cli_says_once_per_outage_that_it_is_waiting(
+    clock: FakeClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """黙って止まったように見せない。同じ停止の間は繰り返さない"""
+    processing = make_job(status=JobStatus.PROCESSING)
+    api = FakeApiClient(
+        job_sequence=[processing, _maintenance(5400), _maintenance(1800), processing]
+        + [_maintenance(None), make_job(status=JobStatus.COMPLETED)],
+    )
+    assert main(["jobs", "wait", "j-1"], api=api) == 0
+    lines = [line for line in capsys.readouterr().err.splitlines() if "maintenance" in line]
+    assert lines == [
+        "[j-1] SateAIs is under planned maintenance; still waiting (about 90 min left)",
+        "[j-1] SateAIs is under planned maintenance; still waiting",
+    ]
 
 
 @pytest.mark.parametrize("retry_after", [3_601, 86_400, 10**18])

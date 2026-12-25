@@ -18,7 +18,11 @@
 - SDK / CLI: `jobs.wait()` の `poll_interval` と CLI の `--poll-interval` の既定を 10 秒から 30 秒に変更。
   指定した値は今のまま効く
 - SDK / CLI: `jobs.wait()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After`（1 時間まで）と
-  `poll_interval` の大きいほうの秒だけ待って続ける。ほかの 5xx は今のまま例外になる
+  `poll_interval` の大きいほうの秒（1 秒以上）だけ待って続ける。ほかの 5xx は今のまま例外になる
+- CLI: `jobs wait` と `analyze --wait` は、計画停止の間も待ち続け、そのことと再開の目安を stderr に出す
+  （前は終了コード 7 で終わっていた）。待つ時間を限るには `--timeout` を付ける
+- SDK: 既定の間隔が延びたため、未知のステータスが続いて `UnknownJobStatusError` になるまでの時間も
+  約 100 秒から約 300 秒に延びる（回数の `max_unknown_polls=10` は同じ）
 
 ### Fixed
 
