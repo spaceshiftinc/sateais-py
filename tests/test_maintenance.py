@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+import struct
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -189,6 +191,18 @@ def test_cli_spinner_stays_on_one_line_during_maintenance(
     assert ("under maintenance" if shows_minutes else "API paused") in line
     assert ("1440 min" in line) is shows_minutes
     assert len(line) <= columns
+
+
+def test_cli_spinner_measures_the_terminal_it_draws_on() -> None:
+    """結果をファイルに送る（stdout が端末でない）ときも、描く先（stderr）の幅で決める"""
+    pty = pytest.importorskip("pty")
+    fcntl, termios = pytest.importorskip("fcntl"), pytest.importorskip("termios")
+    main_fd, terminal_fd = pty.openpty()
+    fcntl.ioctl(terminal_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 50, 0, 0))
+    with os.fdopen(main_fd), os.fdopen(terminal_fd, "w") as terminal:
+        spinner = SatelliteSpinner(terminal)
+        _SpinnerProgress(spinner).on_maintenance(_maintenance(5_400))
+    assert spinner._status == "API paused"
 
 
 @pytest.mark.parametrize("retry_after", [3_601, 86_400, 10**18])
