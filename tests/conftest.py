@@ -6,8 +6,11 @@ Client / CLI のテストで HTTP 通信を排除するために使う。
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any
+
+import pytest
 
 from sateais import ApiClient
 from sateais._types import (
@@ -30,8 +33,9 @@ class FakeApiClient:
         fetched_results: get_job_result() で問い合わせられた job_id のリスト
         next_job: get_job / submit_analysis が返す Job
         next_preview: preview_analysis が返す AnalysisPreview
-        job_sequence: 指定されている場合、get_job 呼び出しごとに先頭から消費
+        job_sequence: 指定されている場合、get_job 呼び出しごとに先頭から消費（例外なら送出）
         result: get_job_result が返す GeoJSON dict
+        result_errors: 指定されている場合、get_job_result 呼び出しごとに先頭から消費して送出
         closed: close() が呼ばれたかのフラグ
     """
 
@@ -41,8 +45,9 @@ class FakeApiClient:
     fetched_results: list[str] = field(default_factory=list)
     next_job: Job | None = None
     next_preview: AnalysisPreview | None = None
-    job_sequence: list[Job] = field(default_factory=list)
+    job_sequence: list[Job | Exception] = field(default_factory=list)
     result: dict[str, Any] = field(default_factory=dict)
+    result_errors: list[Exception] = field(default_factory=list)
     closed: bool = False
 
     def submit_analysis(self, request: AnalysisRequest) -> Job:
@@ -58,16 +63,41 @@ class FakeApiClient:
     def get_job(self, job_id: str) -> Job:
         self.fetched.append(job_id)
         if self.job_sequence:
-            return self.job_sequence.pop(0)
+            item = self.job_sequence.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
         assert self.next_job is not None, "FakeApiClient.next_job not set"
         return self.next_job
 
     def get_job_result(self, job_id: str) -> dict[str, Any]:
         self.fetched_results.append(job_id)
+        if self.result_errors:
+            raise self.result_errors.pop(0)
         return self.result
 
     def close(self) -> None:
         self.closed = True
+
+
+@dataclass
+class FakeClock:
+    """sleep した分だけ進む時計（wait の待ち時間を実時間なしで検証する）"""
+
+    now: float = 0.0
+    sleeps: list[float] = field(default_factory=list)
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    fake = FakeClock()
+    monkeypatch.setattr(time, "sleep", fake.sleep)
+    monkeypatch.setattr(time, "monotonic", lambda: fake.now)
+    return fake
 
 
 def make_job(

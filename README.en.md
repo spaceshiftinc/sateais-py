@@ -107,11 +107,14 @@ job = client.jobs.status(job_id)            # fetch the current state once
 geojson = client.jobs.result(job_id)        # result of a completed job
 geojson = client.jobs.wait(
     job_id,
-    poll_interval=10,                       # seconds
+    poll_interval=30,                       # seconds (default 30)
     timeout=600,                            # seconds, None for no limit
     on_poll=lambda j: print(j.status),      # progress callback
 )
 ```
+
+During planned maintenance `wait()` does not raise: it keeps waiting, sleeping for the
+larger of `Retry-After` (capped at one hour) and `poll_interval` (this time counts toward `timeout`).
 
 ### Exceptions
 
@@ -122,11 +125,16 @@ geojson = client.jobs.wait(
 | `InsufficientCreditsError` | 402 |
 | `NotFoundError` | 404 / 410 |
 | `RateLimitError` | 429 |
+| `MaintenanceError` | 503 `MAINTENANCE` (planned maintenance). `retry_after` holds the seconds until the expected resumption (`None` if unavailable) |
 | `APIError` | Other HTTP errors |
 | `JobFailedError` | Job failed during `wait()` |
 | `JobTimeoutError` | `wait()` timed out |
 | `CredentialsNotFoundError` | API key could not be resolved |
 | `InvalidAnalysisRequestError` | Invalid combination of required parameters |
+
+`MaintenanceError` is a subclass of `APIError`. The SDK never resends a submission
+(`client.analyze.*`) automatically, to avoid duplicate jobs. Wait about `retry_after`
+seconds and submit again.
 
 ## CLI
 

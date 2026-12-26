@@ -9,19 +9,28 @@ import argparse
 import dataclasses
 import getpass
 import json
+import math
 import os
 import shutil
 import sys
 import time
 from typing import Any
 
-from ._client import ENV_API_KEY, ENV_BASE_URL, Analyze, Jobs, PollCallback, Preview
+from ._client import (
+    DEFAULT_POLL_INTERVAL,
+    ENV_API_KEY,
+    ENV_BASE_URL,
+    Analyze,
+    Jobs,
+    Preview,
+)
 from ._credentials import load_api_key, save_api_key
 from ._errors import (
     APIError,
     CredentialsNotFoundError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
     SateAIsError,
 )
 from ._fun import (
@@ -214,8 +223,8 @@ def _add_analyze(sub: argparse._SubParsersAction) -> None:
         sp.add_argument(
             "--poll-interval",
             type=float,
-            default=10.0,
-            help="Polling interval in seconds (default: 10)",
+            default=DEFAULT_POLL_INTERVAL,
+            help="Polling interval in seconds (default: 30)",
         )
         sp.add_argument(
             "--timeout",
@@ -256,7 +265,7 @@ def _add_jobs(sub: argparse._SubParsersAction) -> None:
 
     sp = jobs_sub.add_parser("wait", help="Wait for job completion and download result")
     sp.add_argument("job_id")
-    sp.add_argument("--poll-interval", type=float, default=10.0)
+    sp.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
     sp.add_argument("--timeout", type=float, default=None)
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
     sp.add_argument("--ducky", action="store_true", help=argparse.SUPPRESS)
@@ -595,34 +604,64 @@ def _wait_for_job(
     """
     render: RenderFn | None = _render_motomura if ducky else None
     with SatelliteSpinner(render=render) as spinner:
-        on_poll = _spinner_callback(spinner) if spinner.enabled else _process_callback()
+        progress = _SpinnerProgress(spinner) if spinner.enabled else _LogProgress(job_id)
+        jobs._on_maintenance = progress.on_maintenance
         return jobs.wait(
             job_id,
             poll_interval=poll_interval,
             timeout=timeout,
-            on_poll=on_poll,
+            on_poll=progress.on_poll,
         )
 
 
-def _spinner_callback(spinner: SatelliteSpinner) -> PollCallback:
-    """ポーリングごとにスピナーの表示ステータスを更新するコールバック"""
-
-    def _cb(job: Job) -> None:
-        spinner.set_status(job.status.value)
-
-    return _cb
+# スピナーの行に、再開の目安まで収まる端末の幅
+_WIDE_TERM_W = 70
 
 
-def _process_callback() -> PollCallback:
-    """wait 中の進捗を stderr に出すコールバック（同じ status は重複表示しない）"""
-    last: dict[str, str] = {}
+class _SpinnerProgress:
+    """wait 中の様子をスピナーのステータスに出す（対話端末）"""
 
-    def _cb(job: Job) -> None:
-        if last.get("status") != job.status.value:
-            _eprint(f"[{job.job_id}] status={job.status.value}")
-            last["status"] = job.status.value
+    def __init__(self, spinner: SatelliteSpinner) -> None:
+        self._spinner = spinner
 
-    return _cb
+    def on_poll(self, job: Job) -> None:
+        self._spinner.set_status(job.status.value)
+
+    def on_maintenance(self, error: MaintenanceError) -> None:
+        # 折り返すと画面が流れ続けるので、狭い端末では短い文にする
+        wide = self._spinner.columns() >= _WIDE_TERM_W
+        self._spinner.set_status(
+            f"under maintenance{_minutes_left(error)}" if wide else "API paused"
+        )
+
+
+class _LogProgress:
+    """wait 中の様子を stderr に 1 行ずつ出す（前の行と同じ状態は繰り返さない）"""
+
+    def __init__(self, job_id: str) -> None:
+        self._job_id = job_id
+        self._last: str | None = None
+
+    def on_poll(self, job: Job) -> None:
+        self._log(job.status.value, f"status={job.status.value}")
+
+    def on_maintenance(self, error: MaintenanceError) -> None:
+        self._log(
+            "maintenance",
+            f"SateAIs is under planned maintenance; still waiting{_minutes_left(error)}",
+        )
+
+    def _log(self, state: str, text: str) -> None:
+        if self._last != state:
+            _eprint(f"[{self._job_id}] {text}")
+            self._last = state
+
+
+def _minutes_left(error: MaintenanceError) -> str:
+    """再開の目安。API の上限（24 時間）を超える値は当てにならないので出さない"""
+    if not error.retry_after or error.retry_after > 86_400:
+        return ""
+    return f" (about {math.ceil(error.retry_after / 60)} min left)"
 
 
 def _exit_code_for_status(status_code: int) -> int:
