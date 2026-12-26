@@ -53,6 +53,27 @@ class RateLimitError(APIError):
     """レート制限超過（429）"""
 
 
+class MaintenanceError(APIError):
+    """計画停止のため API が受け付けを止めている（503 `MAINTENANCE`）
+
+    投入でこの例外になったとき、ジョブは作られていない。SDK は自動で送り直さない。
+
+    Attributes:
+        retry_after: 再開の目安までの秒数（`Retry-After` ヘッダ）。無い・読めないときは None
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str | None,
+        message: str,
+        *,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(status_code, code, message)
+        self.retry_after = retry_after
+
+
 class JobFailedError(SateAIsError):
     """ジョブが failed 状態で終了した
 

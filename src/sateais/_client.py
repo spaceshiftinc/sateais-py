@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Generic, TypeVar
 
 from ._credentials import load_api_key
@@ -16,6 +17,7 @@ from ._errors import (
     CredentialsNotFoundError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
     SateAIsError,
     UnknownJobStatusError,
 )
@@ -31,6 +33,15 @@ from ._types import (
 
 ENV_API_KEY = "SATEAIS_API_KEY"
 ENV_BASE_URL = "SATEAIS_BASE_URL"
+
+#: `Jobs.wait` と CLI の `--poll-interval` の既定（秒）
+DEFAULT_POLL_INTERVAL = 30.0
+
+#: `Retry-After` に従って 1 回に待つ最長（秒）。予定より早い再開に気づくため、1 時間で確かめ直す
+_MAX_RETRY_AFTER_SLEEP = 3_600
+
+# 計画停止の間に 1 回に待つ最短の秒。poll_interval が 0 でも、休まず打ち続けない
+_MIN_MAINTENANCE_SLEEP = 1
 
 PollCallback = Callable[[Job], None]
 
@@ -370,6 +381,9 @@ class Preview(_AnalysisEndpoints[AnalysisPreview]):
 class Jobs:
     """ジョブ管理用ファサード"""
 
+    # CLI が、計画停止を待っていることを表示するために差し込む（公開 API ではない）
+    _on_maintenance: Callable[[MaintenanceError], None] | None = None
+
     def __init__(self, api: ApiClient) -> None:
         self._api = api
 
@@ -397,7 +411,7 @@ class Jobs:
         self,
         job_id: str,
         *,
-        poll_interval: float = 10.0,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float | None = None,
         on_poll: PollCallback | None = None,
         max_unknown_polls: int = 10,
@@ -405,11 +419,14 @@ class Jobs:
         """ジョブが完了するまで待機し、結果 GeoJSON を返す
 
         結果が zip アーカイブのジョブ（lulc）には `wait_archive` を使う。
+        計画停止の応答（503 `MAINTENANCE`）が返っても、ジョブは失敗にせず待ち続ける。
+        その間は `Retry-After`（1 時間まで）と `poll_interval` の大きいほうの秒だけ待ち、
+        `on_poll` は呼ばれない。
 
         Args:
             job_id: ジョブID
-            poll_interval: ポーリング間隔（秒）
-            timeout: タイムアウト秒数。None で無限待機
+            poll_interval: ポーリング間隔（秒）。既定 30 秒
+            timeout: タイムアウト秒数。None で無限待機。計画停止の間も数える
             on_poll: 毎回のポーリング後に呼ばれるコールバック
             max_unknown_polls: ステータスが UNKNOWN のまま連続して許容するポーリング回数。
                 これを超えたら `UnknownJobStatusError` を送出する。既定 `timeout=None`
@@ -421,25 +438,29 @@ class Jobs:
             UnknownJobStatusError: UNKNOWN が max_unknown_polls 回連続した場合
             SateAIsError: 結果が zip アーカイブのジョブだった場合
         """
-        job = self._wait_completed(
+
+        def collect(job: Job) -> dict[str, Any]:
+            if job.result_is_archive:
+                raise SateAIsError(
+                    f"Job {job_id} produces a zip archive, not GeoJSON; use jobs.wait_archive() "
+                    "or jobs.result_archive() instead."
+                )
+            return self._api.get_job_result(job_id)
+
+        return self._wait_and_collect(
             job_id,
+            collect,
             poll_interval=poll_interval,
             timeout=timeout,
             on_poll=on_poll,
             max_unknown_polls=max_unknown_polls,
         )
-        if job.result_is_archive:
-            raise SateAIsError(
-                f"Job {job_id} produces a zip archive, not GeoJSON; use jobs.wait_archive() "
-                "or jobs.result_archive() instead."
-            )
-        return self._api.get_job_result(job_id)
 
     def wait_archive(
         self,
         job_id: str,
         *,
-        poll_interval: float = 10.0,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float | None = None,
         on_poll: PollCallback | None = None,
         max_unknown_polls: int = 10,
@@ -449,43 +470,53 @@ class Jobs:
         引数と送出する例外は `wait` と同じ。結果が GeoJSON のジョブだった場合は
         `SateAIsError` を送出する。
         """
-        job = self._wait_completed(
+
+        def collect(job: Job) -> bytes:
+            # result_path が無い（古い API 応答）場合は形式を判定できないので取得を試みる
+            if job.result_path is not None and not job.result_is_archive:
+                raise SateAIsError(
+                    f"Job {job_id} produces GeoJSON, not a zip archive; use jobs.wait() "
+                    "or jobs.result() instead."
+                )
+            return self._api.get_job_result_archive(job_id)
+
+        return self._wait_and_collect(
             job_id,
+            collect,
             poll_interval=poll_interval,
             timeout=timeout,
             on_poll=on_poll,
             max_unknown_polls=max_unknown_polls,
         )
-        # result_path が無い（古い API 応答）場合は形式を判定できないので取得を試みる
-        if job.result_path is not None and not job.result_is_archive:
-            raise SateAIsError(
-                f"Job {job_id} produces GeoJSON, not a zip archive; use jobs.wait() "
-                "or jobs.result() instead."
-            )
-        return self._api.get_job_result_archive(job_id)
 
-    def _wait_completed(
+    def _wait_and_collect(
         self,
         job_id: str,
+        collect: Callable[[Job], T],
         *,
         poll_interval: float,
         timeout: float | None,
         on_poll: PollCallback | None,
         max_unknown_polls: int = 10,
-    ) -> Job:
-        """ジョブが completed になるまでポーリングし、その時点の Job を返す
+    ) -> T:
+        """ジョブが completed になるまでポーリングし、collect で取った結果を返す
 
-        結果の取得は呼び出し側に任せる（結果の形式がジョブ種別で異なるため）。
+        結果の形式はジョブ種別で異なるので、取り方は呼び出し側が渡す。取得が計画停止に
+        当たったときも待って取り直せるよう、取得までをここで行う。
         """
         start = time.monotonic()
         unknown_streak = 0
         while True:
-            job = self._api.get_job(job_id)
+            job = self._through_maintenance(
+                lambda: self._api.get_job(job_id), job_id, poll_interval, timeout, start
+            )
             if on_poll is not None:
                 on_poll(job)
 
             if job.is_completed:
-                return job
+                return self._through_maintenance(
+                    partial(collect, job), job_id, poll_interval, timeout, start
+                )
             if job.is_failed:
                 raise JobFailedError(job)
 
@@ -499,10 +530,46 @@ class Jobs:
             else:
                 unknown_streak = 0
 
-            if timeout is not None and time.monotonic() - start > timeout:
+            delay = _within_timeout(poll_interval, timeout, start)
+            if delay is None:
                 raise JobTimeoutError(
                     f"Job {job_id} did not complete within {timeout}s "
                     f"(last status={job.status.value})"
                 )
+            time.sleep(delay)
 
-            time.sleep(poll_interval)
+    def _through_maintenance(
+        self,
+        fetch: Callable[[], T],
+        job_id: str,
+        poll_interval: float,
+        timeout: float | None,
+        start: float,
+    ) -> T:
+        """fetch を呼び、計画停止の応答の間は待って呼び直す（wait の読み取り専用）"""
+        while True:
+            try:
+                return fetch()
+            except MaintenanceError as e:
+                if self._on_maintenance is not None:
+                    self._on_maintenance(e)
+                wanted = max(
+                    poll_interval,
+                    _MIN_MAINTENANCE_SLEEP,
+                    min(e.retry_after or 0, _MAX_RETRY_AFTER_SLEEP),
+                )
+                delay = _within_timeout(wanted, timeout, start)
+                if delay is None:
+                    raise JobTimeoutError(
+                        f"Job {job_id} did not complete within {timeout}s "
+                        "(API is under maintenance)"
+                    ) from e
+            time.sleep(delay)
+
+
+def _within_timeout(delay: float, timeout: float | None, start: float) -> float | None:
+    """待つ秒を timeout までの残りに収める（すでに過ぎていれば None）"""
+    if timeout is None:
+        return delay
+    remaining = timeout - (time.monotonic() - start)
+    return min(delay, remaining) if remaining > 0 else None

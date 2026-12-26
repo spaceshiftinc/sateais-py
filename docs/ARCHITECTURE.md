@@ -108,8 +108,9 @@ class ApiClient(Protocol):
 
 - `Jobs.result` / `Jobs.wait` は GeoJSON の `dict`、`Jobs.result_archive` / `Jobs.wait_archive`
   は zip の `bytes` を返す。戻り型を分けて `wait()` の型を壊さない
-- ポーリングは `Jobs._wait_completed()` に集約し、結果の取得だけを各メソッドが行う。
-  CLI もこれを使い、待ち終えた `Job` の形式を見て出力方法を決める（`cli._output_result`）
+- ポーリングと結果の取得は `Jobs._wait_and_collect()` に集約し、取り方だけを呼び出し側が渡す。
+  取得の直前に計画停止が始まっても待って取り直せるようにするため。CLI もこれを使い、
+  完了した `Job` の形式を見て取り方を決める（`cli._fetch_result`）
 - zip は端末を汚さないよう CLI では `-o FILE` への書き出しのみ。`analyze lulc --wait` は
   `-o` 漏れを投入前に弾く（待ち終えてから失敗するとクレジットだけ消費されるため）
 
@@ -182,6 +183,7 @@ class AnalysisRequest:
 
 1. `_errors.py` に新例外クラスを追加
 2. `_http._STATUS_CODE_MAP` に HTTP ステータス → 例外のマッピング追加
+   （同じステータスを `code` で分けるもの（503 `MAINTENANCE`）は `_raise_api_error` で分ける）
 3. `__init__.py` の `__all__` に追加
 4. `tests/test_http.py::test_http_errors_map_to_domain_exceptions` のパラメータに追加
 
@@ -195,5 +197,6 @@ tests/
 ├── test_http.py           # HttpApiClient（httpx.MockTransport）
 ├── test_credentials.py    # load_api_key / save_api_key（tmp_path）
 ├── test_client.py         # Client / Analyze / Preview / Jobs（FakeApiClient + monkeypatch time）
+├── test_maintenance.py    # 計画停止の応答（503 MAINTENANCE）の見分けと wait
 └── test_cli.py            # CLI（FakeApiClient 注入）
 ```

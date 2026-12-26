@@ -147,7 +147,7 @@ job = client.jobs.status(job_id)            # 現在の状態を1回取得
 geojson = client.jobs.result(job_id)        # 完了済ジョブの結果
 geojson = client.jobs.wait(
     job_id,
-    poll_interval=10,                       # 秒
+    poll_interval=30,                       # 秒（既定 30）
     timeout=600,                            # 秒、None で無限
     on_poll=lambda j: print(j.status),      # 進捗コールバック
 )
@@ -155,6 +155,9 @@ data = client.jobs.result_archive(job_id)   # 結果が zip のジョブ（lulc�
 data = client.jobs.wait_archive(job_id)     # 同上を完了まで待って取得（引数は wait と同じ）
 job.result_is_archive                       # 結果が zip か（completed のときだけ判定できる）
 ```
+
+計画停止の間も `wait()` / `wait_archive()` は例外にならず、`Retry-After`（1 時間まで）と `poll_interval` の
+大きいほうの秒だけ待って続けます（`timeout` には数えます）。
 
 ### 例外
 
@@ -165,12 +168,16 @@ job.result_is_archive                       # 結果が zip か（completed の�
 | `InsufficientCreditsError` | 402 |
 | `NotFoundError` | 404 / 410 |
 | `RateLimitError` | 429 |
+| `MaintenanceError` | 503 `MAINTENANCE`（計画停止）。`retry_after` に再開の目安までの秒（無ければ `None`） |
 | `APIError` | 上記以外のHTTPエラー |
 | `JobFailedError` | `wait()` 中にジョブが failed |
 | `JobTimeoutError` | `wait()` がタイムアウト |
 | `UnknownJobStatusError` | `wait()` 中に未知ステータスが連続 |
 | `CredentialsNotFoundError` | APIキーが解決できない |
 | `InvalidAnalysisRequestError` | 必須パラメータの組合せ不正 |
+
+`MaintenanceError` は `APIError` のサブクラスです。投入（`client.analyze.*`）で起きても、
+二重の投入を避けるため SDK は自動で送り直しません。`retry_after` 秒ほど待ってから送り直してください。
 
 ## CLI
 
