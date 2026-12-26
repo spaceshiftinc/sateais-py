@@ -182,6 +182,7 @@ class AnalysisRequest:
 
 1. `_errors.py` に新例外クラスを追加
 2. `_http._STATUS_CODE_MAP` に HTTP ステータス → 例外のマッピング追加
+   （同じステータスを `code` で分けるもの（503 `MAINTENANCE`）は `_raise_api_error` で分ける）
 3. `__init__.py` の `__all__` に追加
 4. `tests/test_http.py::test_http_errors_map_to_domain_exceptions` のパラメータに追加
 
@@ -195,5 +196,6 @@ tests/
 ├── test_http.py           # HttpApiClient（httpx.MockTransport）
 ├── test_credentials.py    # load_api_key / save_api_key（tmp_path）
 ├── test_client.py         # Client / Analyze / Preview / Jobs（FakeApiClient + monkeypatch time）
+├── test_maintenance.py    # 計画停止の応答（503 MAINTENANCE）の見分けと wait
 └── test_cli.py            # CLI（FakeApiClient 注入）
 ```

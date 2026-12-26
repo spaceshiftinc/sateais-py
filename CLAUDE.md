@@ -70,7 +70,7 @@ from sateais import (
     AnalysisPreview, PreviewCredits, Coverage, CoverageMethod, SceneWarning,
     load_api_key, save_api_key,
     SateAIsError, APIError, AuthenticationError, ValidationError,
-    InsufficientCreditsError, NotFoundError, RateLimitError,
+    InsufficientCreditsError, NotFoundError, RateLimitError, MaintenanceError,
     JobFailedError, JobTimeoutError, CredentialsNotFoundError,
     InvalidAnalysisRequestError,
 )
@@ -120,6 +120,7 @@ tests/
 ├── test_http.py           # HttpApiClient（httpx.MockTransport）
 ├── test_credentials.py    # load/save (tmp_path)
 ├── test_client.py         # Client / Analyze / Preview / Jobs（FakeApiClient + monkeypatch time）
+├── test_maintenance.py    # 計画停止の応答（503 MAINTENANCE）の見分けと wait
 └── test_cli.py            # CLI（FakeApiClient 注入）
 ```
 

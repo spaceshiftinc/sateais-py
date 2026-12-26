@@ -150,8 +150,17 @@ class SatelliteSpinner:
         isatty = getattr(self._stream, "isatty", None)
         if not (callable(isatty) and isatty()):
             return False
-        width = shutil.get_terminal_size(fallback=(80, 24)).columns
-        return width >= _MIN_TERM_W
+        return self.columns() >= _MIN_TERM_W
+
+    def columns(self) -> int:
+        """描く先の端末の幅
+
+        shutil は stdout の幅を見るので、結果をファイルに送ると（`> out.json`）当てにならない。
+        """
+        try:
+            return os.get_terminal_size(self._stream.fileno()).columns
+        except (AttributeError, OSError, ValueError):
+            return shutil.get_terminal_size(fallback=(80, 24)).columns
 
     def _supports_truecolor(self) -> bool:
         """truecolor（24bit カラー）対応端末かどうか（NO_COLOR を尊重）"""

@@ -21,7 +21,7 @@ from sateais import (
     ValidationError,
 )
 from sateais.cli import main
-from tests.conftest import FakeApiClient, make_job, make_preview
+from tests.conftest import FakeApiClient, FakeClock, make_job, make_preview
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +70,19 @@ def test_analyze_with_wait_outputs_geojson(capsys: pytest.CaptureFixture[str]) -
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["type"] == "FeatureCollection"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["analyze", "ship", "--scene-id", "S1A_X", "--wait"], ["jobs", "wait", "j-1"]],
+)
+def test_wait_commands_poll_every_30_seconds_by_default(clock: FakeClock, argv: list[str]) -> None:
+    api = FakeApiClient(
+        next_job=make_job(status=JobStatus.PENDING),
+        job_sequence=[make_job(status=JobStatus.PENDING), make_job(status=JobStatus.COMPLETED)],
+    )
+    assert main(argv, api=api) == 0
+    assert clock.sleeps == [30.0]
 
 
 def test_analyze_with_json_params(capsys: pytest.CaptureFixture[str]) -> None:

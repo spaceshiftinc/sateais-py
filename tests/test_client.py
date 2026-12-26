@@ -21,7 +21,7 @@ from sateais import (
     SateAIsError,
     UnknownJobStatusError,
 )
-from tests.conftest import FakeApiClient, make_job, make_preview
+from tests.conftest import FakeApiClient, FakeClock, make_job, make_preview
 
 
 @pytest.fixture(autouse=True)
@@ -129,6 +129,23 @@ def test_jobs_wait_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     client = Client(api_key="sk", api=api)
     with pytest.raises(JobTimeoutError):
         client.jobs.wait("j-1", poll_interval=0, timeout=1.0)
+
+
+def test_jobs_wait_polls_every_30_seconds_by_default(clock: FakeClock) -> None:
+    api = FakeApiClient(
+        job_sequence=[make_job(status=JobStatus.PENDING), make_job(status=JobStatus.COMPLETED)]
+    )
+    Client(api=api).jobs.wait("j-1")
+    assert clock.sleeps == [30.0]
+
+
+def test_jobs_wait_does_not_sleep_past_timeout(clock: FakeClock) -> None:
+    """間隔より短い残り時間しか無ければ、期限までだけ待ち、最後に 1 回確かめる"""
+    api = FakeApiClient(next_job=make_job(status=JobStatus.PROCESSING))
+    with pytest.raises(JobTimeoutError):
+        Client(api=api).jobs.wait("j-1", poll_interval=30, timeout=45)
+    assert clock.sleeps == [30, 15]
+    assert len(api.fetched) == 3
 
 
 def test_context_manager_does_not_close_injected_api() -> None:
