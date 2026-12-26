@@ -10,6 +10,7 @@ import os
 import struct
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -141,6 +142,29 @@ def test_wait_continues_when_result_download_hits_maintenance(clock: FakeClock) 
     assert result == {"features": []}
     assert clock.sleeps == [60]
     assert polls == ["completed"]
+
+
+_LULC_DONE = make_job(status=JobStatus.COMPLETED, result_path="s3://b/j-1/result.zip")
+
+
+def test_wait_archive_continues_through_maintenance(clock: FakeClock) -> None:
+    """zip の結果でも、問い合わせと取得のどちらで止まっても待つ。既定の間隔も wait と同じ"""
+    api = FakeApiClient(
+        job_sequence=[make_job(status=JobStatus.PROCESSING), _maintenance(60), _LULC_DONE],
+        result_errors=[_maintenance(90)],
+        archive=b"PKzip",
+    )
+    assert Client(api=api).jobs.wait_archive("j-1") == b"PKzip"
+    assert clock.sleeps == [30, 60, 90]
+
+
+def test_cli_waits_when_zip_download_hits_maintenance(clock: FakeClock, tmp_path: Path) -> None:
+    """完了のあと zip を取る直前に止まっても、待って書き出す"""
+    api = FakeApiClient(next_job=_LULC_DONE, result_errors=[_maintenance(60)], archive=b"PKzip")
+    out_file = tmp_path / "lulc.zip"
+    assert main(["jobs", "wait", "j-1", "-o", str(out_file)], api=api) == 0
+    assert out_file.read_bytes() == b"PKzip"
+    assert clock.sleeps == [60]
 
 
 def test_wait_honors_timeout_during_maintenance(clock: FakeClock) -> None:

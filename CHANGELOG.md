@@ -6,8 +6,21 @@
 
 ## [Unreleased]
 
+Sentinel-2 を併用した土地利用・土地被覆分類（LULC）への対応が主な内容。API の
+`POST /api/v1/analyze/lulc` と `GET /api/v1/jobs/{job_id}/result.zip` に追随する。
+
 ### Added
 
+- SDK: `client.analyze.lulc(polygon=, month=)` / `client.preview.lulc(...)`。
+  `satellite_id` の既定は `"sentinel-2"`（API が要求する値）
+- SDK: `AnalysisType.LULC`、`AnalysisRequest.month`、`AnalysisType.requires_month` /
+  `AnalysisType.default_satellite_id`
+- SDK: 結果が zip アーカイブのジョブ向けに `client.jobs.result_archive()` /
+  `client.jobs.wait_archive()`（いずれも `bytes` を返す）と `Job.result_is_archive`
+- CLI: `sateais analyze lulc` / `sateais preview lulc`（`--polygon` / `--month`）。
+  `--json` でも `month` を受け付ける
+- CLI: `jobs result` / `jobs wait` / `analyze --wait` は結果が zip のジョブなら `-o FILE` に
+  バイナリで書き出す（`-o` なしはエラー。`analyze lulc --wait` は投入前に弾く）
 - SDK: 計画停止の応答（503 `MAINTENANCE`）を表す例外 `MaintenanceError` を追加。`APIError` の
   サブクラスなので、今の `except APIError` はそのまま効く。`retry_after` で `Retry-After` を秒の整数で
   読める（秒と HTTP の日付の両方を受け、無い・読めないときは `None`）。投入は、二重の投入を避けるため
@@ -15,9 +28,15 @@
 
 ### Changed
 
+- **破壊的変更**: `ApiClient` Protocol に `get_job_result_archive()` を追加。独自実装を
+  `Client(api=...)` に注入している場合は同メソッドの追加が必要（0.x のため minor で出す）
+- `AnalysisRequest.validate()` が lulc 以外の種別での `month` 指定を拒否する
+- `client.jobs.wait()` は結果が zip のジョブで、GeoJSON の取得を試みず `SateAIsError` を送出し
+  `wait_archive()` を案内する（従来は JSON デコード失敗の `APIError` になっていた）
+- CLI: `jobs result` は結果の形式を判定するため、取得前にジョブの状態を 1 回問い合わせる
 - SDK / CLI: `jobs.wait()` の `poll_interval` と CLI の `--poll-interval` の既定を 10 秒から 30 秒に変更。
   指定した値は今のまま効く
-- SDK / CLI: `jobs.wait()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After`（1 時間まで）と
+- SDK / CLI: `jobs.wait()` / `jobs.wait_archive()` は、計画停止の応答が返ってもジョブを失敗にせず、`Retry-After`（1 時間まで）と
   `poll_interval` の大きいほうの秒（1 秒以上）だけ待って続ける。ほかの 5xx は今のまま例外になる
 - CLI: `jobs wait` と `analyze --wait` は、計画停止の間も待ち続け、そのことと再開の目安を stderr に出す
   （前は終了コード 7 で終わっていた）。待つ時間を限るには `--timeout` を付ける
