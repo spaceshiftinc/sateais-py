@@ -6,7 +6,9 @@
 
 ## [Unreleased]
 
-Sentinel-2 を使う土地利用・土地被覆分類（LULC）と盛土検知への対応が主な内容。API の
+## [0.3.0] - 2026-12-26
+
+Sentinel-2 を使う土地利用・土地被覆分類（LULC）と盛土検知、計画停止への対応が主な内容。API の
 `POST /api/v1/analyze/lulc` / `POST /api/v1/analyze/embankment` と
 `GET /api/v1/jobs/{job_id}/result.zip` に追随する。
 
@@ -19,7 +21,6 @@ Sentinel-2 を使う土地利用・土地被覆分類（LULC）と盛土検知�
   `AnalysisType.accepts_orbit_direction`
 - CLI: `sateais analyze embankment` / `sateais preview embankment`
   （`--polygon` / `--date-start` / `--date-end`）
-
 - SDK: `client.analyze.lulc(polygon=, month=)` / `client.preview.lulc(...)`。
   `satellite_id` の既定は `"sentinel-2"`（API が要求する値）
 - SDK: `AnalysisType.LULC`、`AnalysisRequest.month`、`AnalysisType.requires_month` /
