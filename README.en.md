@@ -119,7 +119,7 @@ Path("lulc.zip").write_bytes(client.jobs.wait_archive(job.job_id))
 ```
 
 - `month` is the last month of the 12-month period (`YYYY-MM`): **even months only**, `2018-02` or later, and already ended
-- The polygon's **whole bounding box** is analysed and billed (bounding-box area 0.5–350 km²). Keep AOIs close to a rectangle
+- The polygon's **whole bounding box** is analysed and billed (bounding-box area 0.5–700 km²). Keep AOIs close to a rectangle
 - `satellite_id` must be `"sentinel-2"` (the default; Sentinel-1 is also used internally, but permission is checked on Sentinel-2)
 - `scene_id` / `date*` / `orbit_direction` are not accepted
 - Calling `jobs.wait()` on a job with a zip result raises `SateAIsError` pointing to `wait_archive()`
@@ -138,7 +138,7 @@ job = client.analyze.embankment(polygon=polygon, date_start="2025-05-01", date_e
 geojson = client.jobs.wait(job.job_id)
 ```
 
-- Polygon area 0.1–12,500 km²; the period can be up to 1,095 days (3 years)
+- The area is measured on the polygon's **bounding box** and must be 0.1–12,500 km². There is no limit on the length of the period
 - **Only one Sentinel-2 tile is analysed.** If the AOI spans tiles, the part outside the chosen
   tile is neither analysed nor billed. Check the analysed share with the preview's `coverage`
   before submitting (the estimate is based on that area)

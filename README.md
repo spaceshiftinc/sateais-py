@@ -116,7 +116,7 @@ Path("lulc.zip").write_bytes(client.jobs.wait_archive(job.job_id))
 ```
 
 - `month` は解析期間 12 ヶ月の最終月（`YYYY-MM`）。**偶数月のみ**・2018-02 以降・経過済みの月
-- polygon の**外接矩形全体**が解析・課金されます（外接矩形の面積は 0.5〜350 km²）。矩形に近い形で指定してください
+- polygon の**外接矩形全体**が解析・課金されます（外接矩形の面積は 0.5〜700 km²）。矩形に近い形で指定してください
 - `satellite_id` は `"sentinel-2"` 固定です（既定値。内部では Sentinel-1 も使いますが、権限は Sentinel-2 で判定されます）
 - `scene_id` / `date*` / `orbit_direction` は指定できません
 - 結果が zip のジョブに `jobs.wait()` を使うと、`SateAIsError` で `wait_archive()` を案内します
@@ -134,7 +134,7 @@ job = client.analyze.embankment(polygon=polygon, date_start="2025-05-01", date_e
 geojson = client.jobs.wait(job.job_id)
 ```
 
-- polygon の面積は 0.1〜12,500 km²、期間は最大 1,095 日（3 年）
+- 広さは polygon の**外接矩形の面積**で測り、0.1〜12,500 km² です。期間の長さに上限はありません
 - **解析するのは Sentinel-2 のタイル 1 枚分だけ**です。範囲がタイルをまたぐと、タイルの外は解析も課金もされません。
   解析される割合はプレビューの `coverage` で投入前に確認できます（見積もりもその範囲の面積で出ます）
 - `satellite_id` は `"sentinel-2"` 固定です（既定値）。`orbit_direction` は指定できません
