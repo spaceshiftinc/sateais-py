@@ -288,7 +288,7 @@ class _AnalysisEndpoints(Generic[T]):
 
         Args:
             polygon: WKT polygon (EPSG:4326)。外接矩形全体が解析・課金される。
-                外接矩形の面積は 0.5〜350 km²
+                外接矩形の面積は 0.5〜700 km²
             month: 解析期間の最終月 YYYY-MM。偶数月のみ・2018-02 以降・経過済みの月。
                 "2026-08" なら 2025-09-01〜2026-08-31 を解析する
             satellite_id: "sentinel-2" 固定（API が要求するため）
@@ -320,10 +320,9 @@ class _AnalysisEndpoints(Generic[T]):
         タイルの外は解析も課金もされない（割合は `coverage` で分かる）。
 
         Args:
-            polygon: WKT polygon (EPSG:4326)。面積は 0.1〜12,500 km²
+            polygon: WKT polygon (EPSG:4326)。外接矩形の面積は 0.1〜12,500 km²
             date_start: 期間の開始日 YYYY-MM-DD（変化前のシーンをこの付近から選ぶ）
-            date_end: 期間の終了日 YYYY-MM-DD（変化後のシーンをこの付近から選ぶ）。
-                期間は最大 1,095 日（3 年）
+            date_end: 期間の終了日 YYYY-MM-DD（変化後のシーンをこの付近から選ぶ）
             satellite_id: "sentinel-2" 固定（API が要求するため）
         """
         return self._dispatch(
