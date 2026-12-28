@@ -1,6 +1,6 @@
 """SateAIs Python SDK
 
-Sentinel-1 SAR 衛星画像解析プラットフォーム SateAIs の公式 Python SDK / CLI。
+SAR 衛星画像解析プラットフォーム SateAIs の公式 Python SDK / CLI。
 
 Quickstart:
     >>> from sateais import Client
@@ -30,6 +30,7 @@ from ._errors import (
     InvalidAnalysisRequestError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
     NotFoundError,
     RateLimitError,
     SateAIsError,
@@ -77,6 +78,7 @@ __all__ = [
     "InsufficientCreditsError",
     "NotFoundError",
     "RateLimitError",
+    "MaintenanceError",
     "JobFailedError",
     "JobTimeoutError",
     "UnknownJobStatusError",

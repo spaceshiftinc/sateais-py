@@ -1,12 +1,12 @@
 # sateais
 
-[日本語](https://github.com/spaceshiftinc/sateais-py/blob/v0.2.0/README.md) | **English**
+[日本語](https://github.com/spaceshiftinc/sateais-py/blob/v0.3.0/README.md) | **English**
 
 The official Python SDK and CLI for SateAIs. It provides unified programmatic and
 command-line access to the SAR satellite image analysis APIs (ship detection,
 oil slick detection, new / disappeared building detection, and time-series change
-detection). The currently supported satellite is Sentinel-1, with additional
-satellites planned in future releases.
+detection), plus land use / land cover (LULC) classification and embankment detection
+that use Sentinel-2.
 
 ```bash
 pip install sateais
@@ -56,6 +56,8 @@ export SATEAIS_API_KEY=sk_live_xxxxx
 | `client.analyze.newbuilding(...)` | `polygon`+`date_start`+`date_end` |
 | `client.analyze.disappearbuilding(...)` | Same as above |
 | `client.analyze.timeseries(...)` | Same as above |
+| `client.analyze.lulc(...)` | `polygon`+`month` (result is a zip archive) |
+| `client.analyze.embankment(...)` | `polygon`+`date_start`+`date_end` (Sentinel-2) |
 
 See the [API reference](https://docs.spcsft.com/) for detailed parameters.
 
@@ -100,6 +102,50 @@ if preview.credits.sufficient:
 - `coverage` is returned for inputs that specify a `polygon` (not for `scene_id` inputs, and not when the scene search is unavailable). `None` means "cannot be determined", which is different from "100% will be analyzed" (`ratio=1.0`)
 - For inputs where the billed area is not the requested polygon (e.g. `scene_id`), `credits.estimated` is `None` and `warnings` contains `CREDITS_NOT_ESTIMABLE`
 
+### Land use / land cover (LULC)
+
+Classifies every 10 m pixel into 15 classes from a year of Sentinel-2 and Sentinel-1 imagery.
+The result is a zip archive (`classes.tif` / `class_stats.json` / `legend.json` /
+`visual.png`), not GeoJSON, so use `jobs.wait_archive()` / `jobs.result_archive()` to get it
+as bytes.
+
+```python
+from pathlib import Path
+
+polygon = "POLYGON((136.27 36.23, 136.37 36.23, 136.37 36.33, 136.27 36.33, 136.27 36.23))"
+preview = client.preview.lulc(polygon=polygon, month="2026-08")   # estimated on the bounding box
+job = client.analyze.lulc(polygon=polygon, month="2026-08")       # analyses 2025-09 to 2026-08
+Path("lulc.zip").write_bytes(client.jobs.wait_archive(job.job_id))
+```
+
+- `month` is the last month of the 12-month period (`YYYY-MM`): **even months only**, `2018-02` or later, and already ended
+- The polygon's **whole bounding box** is analysed and billed (bounding-box area 0.5–700 km²). Keep AOIs close to a rectangle
+- `satellite_id` must be `"sentinel-2"` (the default; Sentinel-1 is also used internally, but permission is checked on Sentinel-2)
+- `scene_id` / `date*` / `orbit_direction` are not accepted
+- Calling `jobs.wait()` on a job with a zip result raises `SateAIsError` pointing to `wait_archive()`
+
+### Embankment detection
+
+Compares two low-cloud Sentinel-2 scenes, one picked near each end of the period, and returns
+areas that look like embankments (raised ground) as polygons. The result is GeoJSON like the
+other detection APIs (properties: `area_sqm` / `confidence`), so use `jobs.wait()` /
+`jobs.result()`.
+
+```python
+polygon = "POLYGON((136.85 35.10, 136.95 35.10, 136.95 35.18, 136.85 35.18, 136.85 35.10))"
+preview = client.preview.embankment(polygon=polygon, date_start="2025-05-01", date_end="2026-05-01")
+job = client.analyze.embankment(polygon=polygon, date_start="2025-05-01", date_end="2026-05-01")
+geojson = client.jobs.wait(job.job_id)
+```
+
+- The area is measured on the polygon's **bounding box** and must be 0.1–12,500 km². There is no limit on the length of the period
+- **Only one Sentinel-2 tile is analysed.** If the AOI spans tiles, the part outside the chosen
+  tile is neither analysed nor billed. Check the analysed share with the preview's `coverage`
+  before submitting (the estimate is based on that area)
+- `satellite_id` must be `"sentinel-2"` (the default). `orbit_direction` is not accepted
+- Only the Sentinel-2 variant is supported. The ALOS-2 variant (comparing two uploaded GeoTIFFs)
+  is not available from the SDK
+
 ### Job management
 
 ```python
@@ -107,11 +153,17 @@ job = client.jobs.status(job_id)            # fetch the current state once
 geojson = client.jobs.result(job_id)        # result of a completed job
 geojson = client.jobs.wait(
     job_id,
-    poll_interval=10,                       # seconds
+    poll_interval=30,                       # seconds (default 30)
     timeout=600,                            # seconds, None for no limit
     on_poll=lambda j: print(j.status),      # progress callback
 )
+data = client.jobs.result_archive(job_id)   # zip result (lulc) as bytes
+data = client.jobs.wait_archive(job_id)     # same, after waiting (same arguments as wait)
+job.result_is_archive                       # whether the result is a zip (known once completed)
 ```
+
+During planned maintenance `wait()` / `wait_archive()` do not raise: they keep waiting, sleeping for the
+larger of `Retry-After` (capped at one hour) and `poll_interval` (this time counts toward `timeout`).
 
 ### Exceptions
 
@@ -122,11 +174,16 @@ geojson = client.jobs.wait(
 | `InsufficientCreditsError` | 402 |
 | `NotFoundError` | 404 / 410 |
 | `RateLimitError` | 429 |
+| `MaintenanceError` | 503 `MAINTENANCE` (planned maintenance). `retry_after` holds the seconds until the expected resumption (`None` if unavailable) |
 | `APIError` | Other HTTP errors |
 | `JobFailedError` | Job failed during `wait()` |
 | `JobTimeoutError` | `wait()` timed out |
 | `CredentialsNotFoundError` | API key could not be resolved |
 | `InvalidAnalysisRequestError` | Invalid combination of required parameters |
+
+`MaintenanceError` is a subclass of `APIError`. The SDK never resends a submission
+(`client.analyze.*`) automatically, to avoid duplicate jobs. Wait about `retry_after`
+seconds and submit again.
 
 ## CLI
 
@@ -135,7 +192,7 @@ sateais login [--api-key sk_...]                  # save the API key (prompts if
 sateais analyze <endpoint> [options] [--wait] [-o FILE]
 sateais preview <endpoint> [options] [-o FILE]    # analyzed area and cost estimate, no job
 sateais jobs status <job_id>
-sateais jobs result <job_id> [-o FILE]
+sateais jobs result <job_id> [-o FILE]           # -o is required for zip results (lulc)
 sateais jobs wait   <job_id> [-o FILE] [--poll-interval N] [--timeout N]
 sateais scene <scene_id>                          # decode a Sentinel-1 scene ID into its components
 ```
@@ -170,6 +227,25 @@ sateais preview newbuilding \
 A `null` in `credits.estimated` means "not determinable before submission", not "free",
 and a `null` `coverage` means "cannot be determined". Do not render them as 0 or 100%.
 
+### Land use / land cover (LULC)
+
+The result is a zip archive, so `--wait`, `jobs result` and `jobs wait` require `-o FILE`.
+If `-o` is missing on `analyze lulc --wait`, the CLI fails before submitting (and before any
+credits are consumed).
+
+```bash
+sateais preview lulc --polygon "POLYGON((...))" --month 2026-08
+sateais analyze lulc --polygon "POLYGON((...))" --month 2026-08 --wait -o lulc.zip
+```
+
+### Embankment detection
+
+```bash
+sateais preview embankment --polygon "POLYGON((...))" --date-start 2025-05-01 --date-end 2026-05-01
+sateais analyze embankment --polygon "POLYGON((...))" --date-start 2025-05-01 --date-end 2026-05-01 \
+  --wait -o embankment.geojson
+```
+
 ### Passing parameters as JSON
 
 Instead of individual flags, `analyze` / `preview` parameters can be supplied together via
@@ -190,7 +266,7 @@ sateais analyze ship --json @base.json --scene-id S1A_OTHER
 ```
 
 Accepted keys: `satellite_id` / `scene_id` / `polygon` / `date` /
-`date_start` / `date_end` / `date_direction` / `orbit_direction`.
+`date_start` / `date_end` / `date_direction` / `orbit_direction` / `month`.
 Unknown keys raise an error.
 
 ### Exit codes
@@ -222,7 +298,7 @@ _http.py                   ← ApiClient Protocol + HttpApiClient
 _types.py , _errors.py     ← entities / exceptions
 ```
 
-For details, see [docs/ARCHITECTURE.md](https://github.com/spaceshiftinc/sateais-py/blob/v0.2.0/docs/ARCHITECTURE.md), and [docs/CONTRIBUTING.md](https://github.com/spaceshiftinc/sateais-py/blob/v0.2.0/docs/CONTRIBUTING.md) for contributors.
+For details, see [docs/ARCHITECTURE.md](https://github.com/spaceshiftinc/sateais-py/blob/v0.3.0/docs/ARCHITECTURE.md), and [docs/CONTRIBUTING.md](https://github.com/spaceshiftinc/sateais-py/blob/v0.3.0/docs/CONTRIBUTING.md) for contributors.
 
 ## Support
 
@@ -230,4 +306,4 @@ For technical inquiries, please contact [console-support@spcsft.com](mailto:cons
 
 ## License
 
-MIT — see [LICENSE](https://github.com/spaceshiftinc/sateais-py/blob/v0.2.0/LICENSE).
+MIT — see [LICENSE](https://github.com/spaceshiftinc/sateais-py/blob/v0.3.0/LICENSE).

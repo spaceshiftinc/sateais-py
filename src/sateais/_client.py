@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any, Generic, TypeVar
 
 from ._credentials import load_api_key
@@ -16,13 +17,31 @@ from ._errors import (
     CredentialsNotFoundError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
+    SateAIsError,
     UnknownJobStatusError,
 )
 from ._http import DEFAULT_API_BASE_URL, ApiClient, HttpApiClient
-from ._types import AnalysisPreview, AnalysisRequest, AnalysisType, Job, JobStatus
+from ._types import (
+    SENTINEL_2_SATELLITE_ID,
+    AnalysisPreview,
+    AnalysisRequest,
+    AnalysisType,
+    Job,
+    JobStatus,
+)
 
 ENV_API_KEY = "SATEAIS_API_KEY"
 ENV_BASE_URL = "SATEAIS_BASE_URL"
+
+#: `Jobs.wait` と CLI の `--poll-interval` の既定（秒）
+DEFAULT_POLL_INTERVAL = 30.0
+
+#: `Retry-After` に従って 1 回に待つ最長（秒）。予定より早い再開に気づくため、1 時間で確かめ直す
+_MAX_RETRY_AFTER_SLEEP = 3_600
+
+# 計画停止の間に 1 回に待つ最短の秒。poll_interval が 0 でも、休まず打ち続けない
+_MIN_MAINTENANCE_SLEEP = 1
 
 PollCallback = Callable[[Job], None]
 
@@ -44,6 +63,18 @@ class Client:
         >>> preview = client.preview.newbuilding(
         ...     polygon="POLYGON((...))", date_start="2025-01-01", date_end="2025-06-30"
         ... )
+
+        土地利用・土地被覆（結果は zip アーカイブ）:
+
+        >>> job = client.analyze.lulc(polygon="POLYGON((...))", month="2026-08")
+        >>> archive = client.jobs.wait_archive(job.job_id)
+
+        盛土検知（Sentinel-2 の 2 時期比較、結果は GeoJSON）:
+
+        >>> job = client.analyze.embankment(
+        ...     polygon="POLYGON((...))", date_start="2025-05-01", date_end="2026-05-01"
+        ... )
+        >>> result = client.jobs.wait(job.job_id)
 
     Args:
         api_key: APIキー。未指定時は環境変数 `SATEAIS_API_KEY`、
@@ -243,6 +274,67 @@ class _AnalysisEndpoints(Generic[T]):
             )
         )
 
+    def lulc(
+        self,
+        *,
+        polygon: str,
+        month: str,
+        satellite_id: str = SENTINEL_2_SATELLITE_ID,
+    ) -> T:
+        """土地利用・土地被覆（LULC）分類の入力を送る
+
+        Sentinel-2 と Sentinel-1 の 1 年分を使い、10 m 画素ごとに 15 クラスへ分類する。
+        結果は GeoJSON ではなく zip アーカイブ（`Jobs.result_archive` で取得）。
+
+        Args:
+            polygon: WKT polygon (EPSG:4326)。外接矩形全体が解析・課金される。
+                外接矩形の面積は 0.5〜700 km²
+            month: 解析期間の最終月 YYYY-MM。偶数月のみ・2018-02 以降・経過済みの月。
+                "2026-08" なら 2025-09-01〜2026-08-31 を解析する
+            satellite_id: "sentinel-2" 固定（API が要求するため）
+        """
+        return self._dispatch(
+            AnalysisRequest(
+                analysis_type=AnalysisType.LULC,
+                satellite_id=satellite_id,
+                polygon=polygon,
+                month=month,
+            )
+        )
+
+    def embankment(
+        self,
+        *,
+        polygon: str,
+        date_start: str,
+        date_end: str,
+        satellite_id: str = SENTINEL_2_SATELLITE_ID,
+    ) -> T:
+        """盛土検知の入力を送る（Sentinel-2 版）
+
+        期間の両端付近から雲の少ない Sentinel-2 シーンを 1 枚ずつ選んで比べ、
+        盛土（土地の嵩上げ）とみられる範囲をポリゴンで返す。結果は GeoJSON
+        （properties は `area_sqm` / `confidence`）。
+
+        解析するのは Sentinel-2 のタイル 1 枚分だけで、範囲がタイルをまたぐと
+        タイルの外は解析も課金もされない（割合は `coverage` で分かる）。
+
+        Args:
+            polygon: WKT polygon (EPSG:4326)。外接矩形の面積は 0.1〜12,500 km²
+            date_start: 期間の開始日 YYYY-MM-DD（変化前のシーンをこの付近から選ぶ）
+            date_end: 期間の終了日 YYYY-MM-DD（変化後のシーンをこの付近から選ぶ）
+            satellite_id: "sentinel-2" 固定（API が要求するため）
+        """
+        return self._dispatch(
+            AnalysisRequest(
+                analysis_type=AnalysisType.EMBANKMENT,
+                satellite_id=satellite_id,
+                polygon=polygon,
+                date_start=date_start,
+                date_end=date_end,
+            )
+        )
+
     def _dispatch(self, request: AnalysisRequest) -> T:
         """検証済みの入力をどこへ送るかをサブクラスが決める"""
         raise NotImplementedError
@@ -288,6 +380,9 @@ class Preview(_AnalysisEndpoints[AnalysisPreview]):
 class Jobs:
     """ジョブ管理用ファサード"""
 
+    # CLI が、計画停止を待っていることを表示するために差し込む（公開 API ではない）
+    _on_maintenance: Callable[[MaintenanceError], None] | None = None
+
     def __init__(self, api: ApiClient) -> None:
         self._api = api
 
@@ -296,24 +391,41 @@ class Jobs:
         return self._api.get_job(job_id)
 
     def result(self, job_id: str) -> dict[str, Any]:
-        """完了したジョブの結果 GeoJSON を取得する"""
+        """完了したジョブの結果 GeoJSON を取得する
+
+        結果が zip アーカイブのジョブ（lulc）には `result_archive` を使う。
+        """
         return self._api.get_job_result(job_id)
+
+    def result_archive(self, job_id: str) -> bytes:
+        """完了したジョブの結果 zip アーカイブを取得する（lulc など）
+
+        Example:
+            >>> from pathlib import Path
+            >>> Path("lulc.zip").write_bytes(client.jobs.result_archive(job_id))
+        """
+        return self._api.get_job_result_archive(job_id)
 
     def wait(
         self,
         job_id: str,
         *,
-        poll_interval: float = 10.0,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float | None = None,
         on_poll: PollCallback | None = None,
         max_unknown_polls: int = 10,
     ) -> dict[str, Any]:
         """ジョブが完了するまで待機し、結果 GeoJSON を返す
 
+        結果が zip アーカイブのジョブ（lulc）には `wait_archive` を使う。
+        計画停止の応答（503 `MAINTENANCE`）が返っても、ジョブは失敗にせず待ち続ける。
+        その間は `Retry-After`（1 時間まで）と `poll_interval` の大きいほうの秒だけ待ち、
+        `on_poll` は呼ばれない。
+
         Args:
             job_id: ジョブID
-            poll_interval: ポーリング間隔（秒）
-            timeout: タイムアウト秒数。None で無限待機
+            poll_interval: ポーリング間隔（秒）。既定 30 秒
+            timeout: タイムアウト秒数。None で無限待機。計画停止の間も数える
             on_poll: 毎回のポーリング後に呼ばれるコールバック
             max_unknown_polls: ステータスが UNKNOWN のまま連続して許容するポーリング回数。
                 これを超えたら `UnknownJobStatusError` を送出する。既定 `timeout=None`
@@ -323,16 +435,87 @@ class Jobs:
             JobFailedError: ジョブが failed 状態で終了した場合
             JobTimeoutError: timeout を超えても完了しなかった場合
             UnknownJobStatusError: UNKNOWN が max_unknown_polls 回連続した場合
+            SateAIsError: 結果が zip アーカイブのジョブだった場合
+        """
+
+        def collect(job: Job) -> dict[str, Any]:
+            if job.result_is_archive:
+                raise SateAIsError(
+                    f"Job {job_id} produces a zip archive, not GeoJSON; use jobs.wait_archive() "
+                    "or jobs.result_archive() instead."
+                )
+            return self._api.get_job_result(job_id)
+
+        return self._wait_and_collect(
+            job_id,
+            collect,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            on_poll=on_poll,
+            max_unknown_polls=max_unknown_polls,
+        )
+
+    def wait_archive(
+        self,
+        job_id: str,
+        *,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        timeout: float | None = None,
+        on_poll: PollCallback | None = None,
+        max_unknown_polls: int = 10,
+    ) -> bytes:
+        """ジョブが完了するまで待機し、結果 zip アーカイブを返す（lulc など）
+
+        引数と送出する例外は `wait` と同じ。結果が GeoJSON のジョブだった場合は
+        `SateAIsError` を送出する。
+        """
+
+        def collect(job: Job) -> bytes:
+            # result_path が無い（古い API 応答）場合は形式を判定できないので取得を試みる
+            if job.result_path is not None and not job.result_is_archive:
+                raise SateAIsError(
+                    f"Job {job_id} produces GeoJSON, not a zip archive; use jobs.wait() "
+                    "or jobs.result() instead."
+                )
+            return self._api.get_job_result_archive(job_id)
+
+        return self._wait_and_collect(
+            job_id,
+            collect,
+            poll_interval=poll_interval,
+            timeout=timeout,
+            on_poll=on_poll,
+            max_unknown_polls=max_unknown_polls,
+        )
+
+    def _wait_and_collect(
+        self,
+        job_id: str,
+        collect: Callable[[Job], T],
+        *,
+        poll_interval: float,
+        timeout: float | None,
+        on_poll: PollCallback | None,
+        max_unknown_polls: int = 10,
+    ) -> T:
+        """ジョブが completed になるまでポーリングし、collect で取った結果を返す
+
+        結果の形式はジョブ種別で異なるので、取り方は呼び出し側が渡す。取得が計画停止に
+        当たったときも待って取り直せるよう、取得までをここで行う。
         """
         start = time.monotonic()
         unknown_streak = 0
         while True:
-            job = self._api.get_job(job_id)
+            job = self._through_maintenance(
+                lambda: self._api.get_job(job_id), job_id, poll_interval, timeout, start
+            )
             if on_poll is not None:
                 on_poll(job)
 
             if job.is_completed:
-                return self._api.get_job_result(job_id)
+                return self._through_maintenance(
+                    partial(collect, job), job_id, poll_interval, timeout, start
+                )
             if job.is_failed:
                 raise JobFailedError(job)
 
@@ -346,10 +529,46 @@ class Jobs:
             else:
                 unknown_streak = 0
 
-            if timeout is not None and time.monotonic() - start > timeout:
+            delay = _within_timeout(poll_interval, timeout, start)
+            if delay is None:
                 raise JobTimeoutError(
                     f"Job {job_id} did not complete within {timeout}s "
                     f"(last status={job.status.value})"
                 )
+            time.sleep(delay)
 
-            time.sleep(poll_interval)
+    def _through_maintenance(
+        self,
+        fetch: Callable[[], T],
+        job_id: str,
+        poll_interval: float,
+        timeout: float | None,
+        start: float,
+    ) -> T:
+        """fetch を呼び、計画停止の応答の間は待って呼び直す（wait の読み取り専用）"""
+        while True:
+            try:
+                return fetch()
+            except MaintenanceError as e:
+                if self._on_maintenance is not None:
+                    self._on_maintenance(e)
+                wanted = max(
+                    poll_interval,
+                    _MIN_MAINTENANCE_SLEEP,
+                    min(e.retry_after or 0, _MAX_RETRY_AFTER_SLEEP),
+                )
+                delay = _within_timeout(wanted, timeout, start)
+                if delay is None:
+                    raise JobTimeoutError(
+                        f"Job {job_id} did not complete within {timeout}s "
+                        "(API is under maintenance)"
+                    ) from e
+            time.sleep(delay)
+
+
+def _within_timeout(delay: float, timeout: float | None, start: float) -> float | None:
+    """待つ秒を timeout までの残りに収める（すでに過ぎていれば None）"""
+    if timeout is None:
+        return delay
+    remaining = timeout - (time.monotonic() - start)
+    return min(delay, remaining) if remaining > 0 else None

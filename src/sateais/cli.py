@@ -9,19 +9,28 @@ import argparse
 import dataclasses
 import getpass
 import json
+import math
 import os
 import shutil
 import sys
 import time
 from typing import Any
 
-from ._client import ENV_API_KEY, ENV_BASE_URL, Analyze, Jobs, PollCallback, Preview
+from ._client import (
+    DEFAULT_POLL_INTERVAL,
+    ENV_API_KEY,
+    ENV_BASE_URL,
+    Analyze,
+    Jobs,
+    Preview,
+)
 from ._credentials import load_api_key, save_api_key
 from ._errors import (
     APIError,
     CredentialsNotFoundError,
     JobFailedError,
     JobTimeoutError,
+    MaintenanceError,
     SateAIsError,
 )
 from ._fun import (
@@ -50,6 +59,8 @@ ANALYZE_ENDPOINTS: tuple[AnalysisType, ...] = (
     AnalysisType.NEWBUILDING,
     AnalysisType.DISAPPEARBUILDING,
     AnalysisType.TIMESERIES,
+    AnalysisType.LULC,
+    AnalysisType.EMBANKMENT,
 )
 
 # スペースシフトの MVV（Mission / Vision / Value）。`sateais mvv` で表示する。
@@ -90,6 +101,7 @@ _PARAM_KEYS: tuple[str, ...] = (
     "date_end",
     "date_direction",
     "orbit_direction",
+    "month",
 )
 
 
@@ -173,16 +185,25 @@ def _add_endpoint_params(sp: argparse.ArgumentParser, dt: AnalysisType) -> None:
             help="Direction for date range filtering",
         )
     elif dt.requires_date_range:
-        # newbuilding / disappearbuilding / timeseries: polygon + date_start + date_end が必須
+        # newbuilding / disappearbuilding / timeseries / embankment:
+        # polygon + date_start + date_end が必須
         # 必須チェックは AnalysisRequest.validate() に集約する
         sp.add_argument("--date-start", help="Start date YYYY-MM-DD")
         sp.add_argument("--date-end", help="End date YYYY-MM-DD")
+    elif dt.requires_month:
+        # lulc: polygon + month のみ
+        sp.add_argument(
+            "--month",
+            help="Last month of the 12-month analysis period, YYYY-MM (even months only)",
+        )
 
-    sp.add_argument(
-        "--orbit-direction",
-        choices=["ascending", "descending"],
-        help="Orbit direction used for scene selection",
-    )
+    # 軌道方向は Sentinel-1 のシーン選定でだけ意味を持つ
+    if dt.accepts_orbit_direction:
+        sp.add_argument(
+            "--orbit-direction",
+            choices=["ascending", "descending"],
+            help="Orbit direction used for scene selection",
+        )
     sp.add_argument(
         "--json",
         dest="json_params",
@@ -195,7 +216,7 @@ def _add_endpoint_params(sp: argparse.ArgumentParser, dt: AnalysisType) -> None:
     sp.add_argument(
         "--satellite-id",
         default=None,
-        help="Satellite ID. Currently 'sentinel-1' is the only supported value (default).",
+        help=f"Satellite ID (default: {dt.default_satellite_id})",
     )
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
 
@@ -209,13 +230,17 @@ def _add_analyze(sub: argparse._SubParsersAction) -> None:
         sp.add_argument(
             "--wait",
             action="store_true",
-            help="Block until job completes, then output result GeoJSON",
+            help=(
+                "Block until job completes, then write the result zip archive to -o FILE"
+                if dt is AnalysisType.LULC
+                else "Block until job completes, then output result GeoJSON"
+            ),
         )
         sp.add_argument(
             "--poll-interval",
             type=float,
-            default=10.0,
-            help="Polling interval in seconds (default: 10)",
+            default=DEFAULT_POLL_INTERVAL,
+            help="Polling interval in seconds (default: 30)",
         )
         sp.add_argument(
             "--timeout",
@@ -249,14 +274,16 @@ def _add_jobs(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
     sp.set_defaults(func=_cmd_jobs_status)
 
-    sp = jobs_sub.add_parser("result", help="Download result GeoJSON")
+    sp = jobs_sub.add_parser(
+        "result", help="Download result (GeoJSON, or a zip archive written to -o FILE)"
+    )
     sp.add_argument("job_id")
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
     sp.set_defaults(func=_cmd_jobs_result)
 
     sp = jobs_sub.add_parser("wait", help="Wait for job completion and download result")
     sp.add_argument("job_id")
-    sp.add_argument("--poll-interval", type=float, default=10.0)
+    sp.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL)
     sp.add_argument("--timeout", type=float, default=None)
     sp.add_argument("-o", "--output", help="Write output to file instead of stdout")
     sp.add_argument("--ducky", action="store_true", help=argparse.SUPPRESS)
@@ -401,7 +428,7 @@ def _build_analysis_request(args: argparse.Namespace) -> AnalysisRequest:
 
     return AnalysisRequest(
         analysis_type=args.analysis_type,
-        satellite_id=params.get("satellite_id") or "sentinel-1",
+        satellite_id=params.get("satellite_id") or args.analysis_type.default_satellite_id,
         scene_id=params.get("scene_id"),
         polygon=params.get("polygon"),
         date=params.get("date"),
@@ -409,6 +436,7 @@ def _build_analysis_request(args: argparse.Namespace) -> AnalysisRequest:
         date_end=params.get("date_end"),
         date_direction=params.get("date_direction"),
         orbit_direction=params.get("orbit_direction"),
+        month=params.get("month"),
     )
 
 
@@ -452,19 +480,26 @@ def _load_json_params(raw: str | None) -> dict[str, Any]:
 
 
 def _cmd_analyze(args: argparse.Namespace, api: ApiClient | None = None) -> int:
+    # zip を返す種別は出力先が無いと待ち終えてから失敗するので、クレジットを
+    # 消費する投入より前に弾く
+    if args.wait and args.analysis_type is AnalysisType.LULC and not args.output:
+        raise ValueError(f"{args.analysis_type.value} --wait requires -o FILE (zip archive)")
+
     with _open_api(api) as api_client:
         request = _build_analysis_request(args)
         job = Analyze(api_client)._dispatch(request)
 
         if args.wait:
+            jobs = Jobs(api_client)
             result = _wait_for_job(
-                Jobs(api_client),
+                jobs,
                 job.job_id,
                 poll_interval=args.poll_interval,
                 timeout=args.timeout,
+                output_path=args.output,
                 ducky=args.ducky,
             )
-            _output_json(result, args.output)
+            _output_result(result, args.output)
         else:
             _output_json(_job_to_dict(job), args.output)
     return 0
@@ -492,22 +527,50 @@ def _cmd_jobs_status(args: argparse.Namespace, api: ApiClient | None = None) -> 
 
 def _cmd_jobs_result(args: argparse.Namespace, api: ApiClient | None = None) -> int:
     with _open_api(api) as api_client:
-        result = Jobs(api_client).result(args.job_id)
-        _output_json(result, args.output)
+        jobs = Jobs(api_client)
+        # 結果の形式（GeoJSON / zip）は result_path でしか分からないので先に状態を取る
+        result = _fetch_result(jobs, jobs.status(args.job_id), args.output)
+        _output_result(result, args.output)
     return 0
 
 
 def _cmd_jobs_wait(args: argparse.Namespace, api: ApiClient | None = None) -> int:
     with _open_api(api) as api_client:
+        jobs = Jobs(api_client)
         result = _wait_for_job(
-            Jobs(api_client),
+            jobs,
             args.job_id,
             poll_interval=args.poll_interval,
             timeout=args.timeout,
+            output_path=args.output,
             ducky=args.ducky,
         )
-        _output_json(result, args.output)
+        _output_result(result, args.output)
     return 0
+
+
+def _fetch_result(jobs: Jobs, job: Job, output_path: str | None) -> dict[str, Any] | bytes:
+    """ジョブの結果を形式に合わせて取得する（zip は出力先が無ければ取得前に断る）"""
+    if not job.result_is_archive:
+        return jobs.result(job.job_id)
+    if not output_path:
+        raise ValueError(f"Job {job.job_id} produces a zip archive; specify -o FILE")
+    return jobs.result_archive(job.job_id)
+
+
+def _output_result(result: dict[str, Any] | bytes, output_path: str | None) -> None:
+    """結果を出力する
+
+    GeoJSON は従来どおり stdout か -o のファイルへ、zip アーカイブはバイナリを端末に
+    流さないよう -o のファイルにだけ書き出す。
+    """
+    if isinstance(result, dict):
+        _output_json(result, output_path)
+        return
+    assert output_path is not None  # _fetch_result が確かめている
+    with open(output_path, "wb") as f:
+        f.write(result)
+    _eprint(f"Wrote {output_path}")
 
 
 class _ApiClientContext:
@@ -585,9 +648,10 @@ def _wait_for_job(
     *,
     poll_interval: float,
     timeout: float | None,
+    output_path: str | None,
     ducky: bool = False,
-) -> dict[str, Any]:
-    """ジョブ完了を待ち、結果 GeoJSON を返す
+) -> dict[str, Any] | bytes:
+    """ジョブ完了を待ち、形式（GeoJSON / zip）に合わせて取った結果を返す
 
     対話端末（stderr が TTY）では衛星スキャンのアスキーアニメーションを表示し、
     パイプ/リダイレクト/テスト時は変化時のみ 1 行の進捗ログにフォールバックする。
@@ -595,34 +659,65 @@ def _wait_for_job(
     """
     render: RenderFn | None = _render_motomura if ducky else None
     with SatelliteSpinner(render=render) as spinner:
-        on_poll = _spinner_callback(spinner) if spinner.enabled else _process_callback()
-        return jobs.wait(
+        progress = _SpinnerProgress(spinner) if spinner.enabled else _LogProgress(job_id)
+        jobs._on_maintenance = progress.on_maintenance
+        return jobs._wait_and_collect(
             job_id,
+            lambda job: _fetch_result(jobs, job, output_path),
             poll_interval=poll_interval,
             timeout=timeout,
-            on_poll=on_poll,
+            on_poll=progress.on_poll,
         )
 
 
-def _spinner_callback(spinner: SatelliteSpinner) -> PollCallback:
-    """ポーリングごとにスピナーの表示ステータスを更新するコールバック"""
-
-    def _cb(job: Job) -> None:
-        spinner.set_status(job.status.value)
-
-    return _cb
+# スピナーの行に、再開の目安まで収まる端末の幅
+_WIDE_TERM_W = 70
 
 
-def _process_callback() -> PollCallback:
-    """wait 中の進捗を stderr に出すコールバック（同じ status は重複表示しない）"""
-    last: dict[str, str] = {}
+class _SpinnerProgress:
+    """wait 中の様子をスピナーのステータスに出す（対話端末）"""
 
-    def _cb(job: Job) -> None:
-        if last.get("status") != job.status.value:
-            _eprint(f"[{job.job_id}] status={job.status.value}")
-            last["status"] = job.status.value
+    def __init__(self, spinner: SatelliteSpinner) -> None:
+        self._spinner = spinner
 
-    return _cb
+    def on_poll(self, job: Job) -> None:
+        self._spinner.set_status(job.status.value)
+
+    def on_maintenance(self, error: MaintenanceError) -> None:
+        # 折り返すと画面が流れ続けるので、狭い端末では短い文にする
+        wide = self._spinner.columns() >= _WIDE_TERM_W
+        self._spinner.set_status(
+            f"under maintenance{_minutes_left(error)}" if wide else "API paused"
+        )
+
+
+class _LogProgress:
+    """wait 中の様子を stderr に 1 行ずつ出す（前の行と同じ状態は繰り返さない）"""
+
+    def __init__(self, job_id: str) -> None:
+        self._job_id = job_id
+        self._last: str | None = None
+
+    def on_poll(self, job: Job) -> None:
+        self._log(job.status.value, f"status={job.status.value}")
+
+    def on_maintenance(self, error: MaintenanceError) -> None:
+        self._log(
+            "maintenance",
+            f"SateAIs is under planned maintenance; still waiting{_minutes_left(error)}",
+        )
+
+    def _log(self, state: str, text: str) -> None:
+        if self._last != state:
+            _eprint(f"[{self._job_id}] {text}")
+            self._last = state
+
+
+def _minutes_left(error: MaintenanceError) -> str:
+    """再開の目安。API の上限（24 時間）を超える値は当てにならないので出さない"""
+    if not error.retry_after or error.retry_after > 86_400:
+        return ""
+    return f" (about {math.ceil(error.retry_after / 60)} min left)"
 
 
 def _exit_code_for_status(status_code: int) -> int:
